@@ -83,13 +83,13 @@ class AuditTests(unittest.TestCase):
 
     def test_known_lab_exception_is_not_reported_as_an_unsafe_campus_rule(self):
         g, c, p, r = fixture()
-        r.insert(0, {'type': 'IPCIDR', 'payload': '10.65.158.22/32', 'proxy': 'EZ-Campus'})
-        r.insert(0, {'type': 'IPCIDR', 'payload': '10.69.255.190/32', 'proxy': 'EZ-Campus'})
-        r.insert(0, {'type': 'IPCIDR', 'payload': '10.61.190.8/32', 'proxy': 'EZ-Campus'})
+        r.insert(0, {'type': 'IPCIDR', 'payload': '192.0.2.30/32', 'proxy': 'EZ-Campus'})
+        r.insert(0, {'type': 'IPCIDR', 'payload': '192.0.2.20/32', 'proxy': 'EZ-Campus'})
+        r.insert(0, {'type': 'IPCIDR', 'payload': '192.0.2.10/32', 'proxy': 'EZ-Campus'})
         self.assertNotIn('unsafe-campus-rule', audit(g, c, p, r))
 
     def test_other_ip_targets_still_cannot_authorize_the_campus_outlet(self):
-        for payload in ['10.65.158.23/32', '10.65.158.0/24', '10.69.255.191/32', '10.69.255.0/24', '10.0.0.0/8', '10.61.190.9/32', '10.62.0.0/16']:
+        for payload in ['192.0.2.31/32', '192.0.2.0/24', '192.0.2.21/32', '10.0.0.0/8', '192.0.2.11/32', '198.51.100.0/24']:
             g, c, p, r = fixture()
             r.insert(0, {'type': 'IPCIDR', 'payload': payload, 'proxy': 'EZ-Campus'})
             self.assertIn('unsafe-campus-rule', audit(g, c, p, r), payload)

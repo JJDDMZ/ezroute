@@ -8,7 +8,7 @@ import socket
 import subprocess
 import sys
 
-CAMPUS_HOSTS = {('IPCIDR', '10.61.190.8/32'), ('IPCIDR', '10.69.255.190/32'), ('IPCIDR', '10.65.158.22/32')}
+CAMPUS_HOSTS = {('IPCIDR', '192.0.2.10/32'), ('IPCIDR', '192.0.2.20/32'), ('IPCIDR', '192.0.2.30/32')}
 
 def audit(generated, runtime, proxies, rules):
     problems = []

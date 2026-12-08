@@ -60,9 +60,9 @@ enum RoutingStrictConfiguration {
         // The school zone is resolved by the campus resolver for every host, not only the
         // hosts observed so far. A new `jw.` or `lib.` service would otherwise be unresolvable
         // while TUN is up, because public resolvers cannot answer an internal name.
-        let school: [String] = ["10.61.10.10#EZ-Campus"]
-        policy["hzcu.edu.cn"] = school
-        policy["+.hzcu.edu.cn"] = school
+        let school: [String] = ["192.0.2.53#EZ-Campus"]
+        policy["campus.example"] = school
+        policy["+.campus.example"] = school
         // Online public DNS stays on USB. Offline campus DNS has finite exact names only:
         // domain-keyword and child proxy exceptions can therefore be evaluated before granting DNS.
         if !online {
@@ -73,7 +73,7 @@ enum RoutingStrictConfiguration {
                 return fields
             }
             for host in hosts where literalTarget(host.lowercased(), rules: domainRules) == campus {
-                if host == "hzcu.edu.cn" || host.hasSuffix(".hzcu.edu.cn") { continue }
+                if host == "campus.example" || host.hasSuffix(".campus.example") { continue }
                 policy[host] = ["223.5.5.5#EZ-Campus", "119.29.29.29#EZ-Campus"]
             }
         }

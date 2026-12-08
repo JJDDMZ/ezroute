@@ -20,14 +20,14 @@ test('unsafe direct catch-all and chained node return blocked configuration',()=
 });
 test('lab IP is blocked at bootstrap until EZ Switch establishes a campus outlet',()=>{
  const out=apply(fixture());
- assert.equal(out.rules[2],'IP-CIDR,10.65.158.22/32,REJECT,no-resolve');
- assert.equal(out.rules[0],'IP-CIDR,10.61.190.8/32,REJECT,no-resolve');
+ assert.equal(out.rules[2],'IP-CIDR,192.0.2.30/32,REJECT,no-resolve');
+ assert.equal(out.rules[0],'IP-CIDR,192.0.2.10/32,REJECT,no-resolve');
 });
 test('portal stays blocked until a campus outlet is verified',()=>{
  const input=fixture();
- input.rules.unshift('IP-CIDR,10.69.255.190/32,new-group,no-resolve');
- assert.deepEqual(apply(input).rules.filter(r=>r.includes('10.69.255.190')),
-   ['IP-CIDR,10.69.255.190/32,REJECT,no-resolve']);
+ input.rules.unshift('IP-CIDR,192.0.2.20/32,new-group,no-resolve');
+ assert.deepEqual(apply(input).rules.filter(r=>r.includes('192.0.2.20')),
+   ['IP-CIDR,192.0.2.20/32,REJECT,no-resolve']);
 });
 test('global script is idempotent when Verge runs it on its own output',()=>{
  const once=apply(fixture());

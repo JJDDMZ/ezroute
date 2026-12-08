@@ -1,9 +1,9 @@
 import Foundation
 
 public enum RoutingLocalExceptions {
-    public static let campusPinned = "10.61.190.8/32"
-    public static let campusPortal = "10.69.255.190/32"
-    public static let campusSSH = "10.65.158.22/32"
+    public static let campusPinned = "192.0.2.10/32"
+    public static let campusPortal = "192.0.2.20/32"
+    public static let campusSSH = "192.0.2.30/32"
     public static let entries = [
         ("实验室服务器", campusPinned),
         ("校园网认证服务器", campusPortal),

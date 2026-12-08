@@ -316,7 +316,13 @@ def main() -> int:
     }
 
     if options.check:
-        stale = [path for path, text in outputs.items() if not path.exists() or path.read_text(encoding="utf-8") != text]
+        # The public checkout tracks Swift output and ignores local evidence.
+        stale = []
+        for path, text in outputs.items():
+            if path != SWIFT and not path.exists():
+                continue
+            if not path.exists() or path.read_text(encoding="utf-8") != text:
+                stale.append(path)
         if stale:
             print("生成物不是最新，请运行 python3 script/generate-strict-whitelist.py：", file=sys.stderr)
             for path in stale:

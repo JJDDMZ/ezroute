@@ -104,7 +104,7 @@ final class RoutingTests: XCTestCase {
         XCTAssertEqual(nodes.first?["mptcp"] as? Bool, false)
         XCTAssertEqual(nodes.first(where: { $0["name"] as? String == "EZ-Campus" })?["interface-name"] as? String, "en0")
         let rules = try XCTUnwrap(output["rules"] as? [String])
-        XCTAssertEqual(rules.first, "IP-CIDR,10.61.190.8/32,EZ-Campus,no-resolve")
+        XCTAssertEqual(rules.first, "IP-CIDR,192.0.2.10/32,EZ-Campus,no-resolve")
         XCTAssertEqual(rules.last, "MATCH,Proxy")
         XCTAssertTrue(rules.contains("DOMAIN-SUFFIX,bilibili.com,EZ-Campus"), "订阅自带的直连规则不能丢")
         XCTAssertEqual(rules.filter { $0.hasPrefix("DOMAIN-SUFFIX,bilibili.com,") }.count, 1, "不能重复注入")
@@ -236,7 +236,7 @@ final class RoutingTests: XCTestCase {
         let data = try RoutingConfiguration.make(baseJSON: JSONSerialization.data(withJSONObject: base), decision: split)
         let output = try JSONSerialization.jsonObject(with: data) as! [String: Any]
         let rules = try XCTUnwrap(output["rules"] as? [String])
-        XCTAssertEqual(rules.first, "IP-CIDR,10.61.190.8/32,EZ-Campus,no-resolve")
+        XCTAssertEqual(rules.first, "IP-CIDR,192.0.2.10/32,EZ-Campus,no-resolve")
         XCTAssertEqual(rules.last, "MATCH,Proxy")
         XCTAssertFalse(rules.contains { $0.hasPrefix("GEOIP,") }, "IP 归属类规则不能用来授权直连")
         XCTAssertFalse(rules.contains { $0.hasPrefix("PROCESS-NAME,") })
@@ -250,7 +250,7 @@ final class RoutingTests: XCTestCase {
     func testKnownLabAddressHasPriorityOverSubscriptionProxyRules() throws {
         let output = try transformed(split)
         let rules = try XCTUnwrap(output["rules"] as? [String])
-        XCTAssertEqual(rules.first, "IP-CIDR,10.61.190.8/32,EZ-Campus,no-resolve")
+        XCTAssertEqual(rules.first, "IP-CIDR,192.0.2.10/32,EZ-Campus,no-resolve")
         XCTAssertEqual(rules.last, "MATCH,Proxy")
         let campus = (output["proxies"] as? [[String: Any]])?.first { $0["name"] as? String == "EZ-Campus" }
         XCTAssertEqual(campus?["interface-name"] as? String, "en0")
@@ -260,9 +260,9 @@ final class RoutingTests: XCTestCase {
         for decision in [RoutingDecision(mode: .usbHotspot, proxyInterface: "en5", directInterface: "en5"),
                          RoutingDecision(mode: .wifiHotspot, proxyInterface: "en0", directInterface: "en0")] {
             let output = try transformed(decision)
-            XCTAssertEqual((output["rules"] as? [String])?.first, "IP-CIDR,10.61.190.8/32,REJECT,no-resolve")
-            XCTAssertEqual((output["rules"] as? [String])?.dropFirst(2).first, "IP-CIDR,10.65.158.22/32,REJECT,no-resolve")
-            XCTAssertEqual((output["rules"] as? [String])?.dropFirst().first, "IP-CIDR,10.69.255.190/32,REJECT,no-resolve")
+            XCTAssertEqual((output["rules"] as? [String])?.first, "IP-CIDR,192.0.2.10/32,REJECT,no-resolve")
+            XCTAssertEqual((output["rules"] as? [String])?.dropFirst(2).first, "IP-CIDR,192.0.2.30/32,REJECT,no-resolve")
+            XCTAssertEqual((output["rules"] as? [String])?.dropFirst().first, "IP-CIDR,192.0.2.20/32,REJECT,no-resolve")
         }
     }
 
@@ -271,9 +271,9 @@ final class RoutingTests: XCTestCase {
             let output = try transformed(decision)
             let dns = try XCTUnwrap(output["dns"] as? [String: Any])
             let policy = try XCTUnwrap(dns["nameserver-policy"] as? [String: [String]])
-            XCTAssertEqual(policy["+.hzcu.edu.cn"], ["10.61.10.10#EZ-Campus"])
-            XCTAssertEqual(policy["hzcu.edu.cn"], ["10.61.10.10#EZ-Campus"])
-            XCTAssertEqual(Set(policy.keys), ["+.hzcu.edu.cn", "hzcu.edu.cn"])
+            XCTAssertEqual(policy["+.campus.example"], ["192.0.2.53#EZ-Campus"])
+            XCTAssertEqual(policy["campus.example"], ["192.0.2.53#EZ-Campus"])
+            XCTAssertEqual(Set(policy.keys), ["+.campus.example", "campus.example"])
             // Under fake-ip the client never sees a real address: the direct outbound
             // resolves the name again at dial time, and that lookup only honours
             // nameserver-policy when this flag is set.
@@ -297,7 +297,7 @@ final class RoutingTests: XCTestCase {
         for decision in [split, wifiHotspot] {
             let output = try transformed(decision)
             let rules = try XCTUnwrap(output["rules"] as? [String])
-            XCTAssertTrue(rules.first?.hasPrefix("IP-CIDR,10.61.190.8/32,") == true, "实验地址那条必须仍在最前")
+            XCTAssertTrue(rules.first?.hasPrefix("IP-CIDR,192.0.2.10/32,") == true, "实验地址那条必须仍在最前")
             let catchAll = try XCTUnwrap(rules.firstIndex { $0.hasPrefix("MATCH,") })
             XCTAssertEqual(catchAll, rules.count - 1)
             for domain in ["xiaohongshu.com", "xhscdn.com", "deepseek.com", "weixinbridge.com", "cn.bing.com"] {

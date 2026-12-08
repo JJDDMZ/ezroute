@@ -14,10 +14,10 @@ public enum RoutingConfigurationError: Error, LocalizedError {
 public enum RoutingConfiguration {
     private static let campus = "EZ-Campus"
     private static let dnsNode = "EZ-USB-DNS"
-    /// Campus resolver for school-internal names; 10.61.10.10 is the DHCP secondary
-    /// and the only one that answers. 10.62.164.14 is silent and intentionally unused.
-    private static let campusDNS = "10.61.10.10"
-    private static let schoolDomain = "hzcu.edu.cn"
+    /// Campus resolver for school-internal names; 192.0.2.53 is the DHCP secondary
+    /// and the only one that answers. 192.0.2.54 is silent and intentionally unused.
+    private static let campusDNS = "192.0.2.53"
+    private static let schoolDomain = "campus.example"
     private static let supported = Set(["trojan", "vmess", "vless", "ss", "ssr", "http", "socks5", "snell"])
 
     /// `appleViaProxy` 为真时放弃注入苹果直连规则,让订阅的苹果服务代理规则接管——
@@ -149,7 +149,7 @@ public enum RoutingConfiguration {
             // up. Only a mode that holds a campus outlet may ask it, and the query still
             // leaves through the campus-bound policy, never the phone. Both the apex and
             // its subdomains are listed so matching does not depend on `+.` semantics.
-            // The second DHCP resolver (10.62.164.14) does not answer and is left out.
+            // The second DHCP resolver (192.0.2.54) does not answer and is left out.
             if decision.mode == .split || decision.mode == .directOnly {
                 let campusResolvers = [campusDNS + "#" + campus]
                 dns["nameserver-policy"] = [schoolDomain: campusResolvers,

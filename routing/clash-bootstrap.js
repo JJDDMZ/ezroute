@@ -70,7 +70,7 @@ function main(config, profileName) {
     const out = ezSubscriptionNormalizer(subscriptionInput(config));
     captureRoutes(out);
     out.mode = 'rule';
-    const pinned = ['10.61.190.8/32', '10.69.255.190/32', '10.65.158.22/32'].map(ip => 'IP-CIDR,' + ip + ',');
+    const pinned = ['192.0.2.10/32', '192.0.2.20/32', '192.0.2.30/32'].map(ip => 'IP-CIDR,' + ip + ',');
     out.rules = [...pinned.map(prefix => prefix + 'REJECT,no-resolve'),
       ...out.rules.filter(rule => !pinned.some(prefix => rule.startsWith(prefix)))];
     for (const node of out.proxies) node['interface-name'] = EZ_BOOTSTRAP_USB;

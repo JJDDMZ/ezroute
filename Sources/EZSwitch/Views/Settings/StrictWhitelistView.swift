@@ -8,10 +8,10 @@ struct StrictWhitelistView: View {
 
     private func visible(_ host: String) -> Bool { search.isEmpty || host.localizedCaseInsensitiveContains(search) }
     private var campusSuffixes: [String] {
-        RoutingStrictDomains.suffixes.filter { $0 == "hzcu.edu.cn" || $0.hasSuffix(".hzcu.edu.cn") }
+        RoutingStrictDomains.suffixes.filter { $0 == "campus.example" || $0.hasSuffix(".campus.example") }
     }
     private var domesticSuffixes: [String] {
-        RoutingStrictDomains.suffixes.filter { !($0 == "hzcu.edu.cn" || $0.hasSuffix(".hzcu.edu.cn")) }
+        RoutingStrictDomains.suffixes.filter { !($0 == "campus.example" || $0.hasSuffix(".campus.example")) }
     }
 
     var body: some View {

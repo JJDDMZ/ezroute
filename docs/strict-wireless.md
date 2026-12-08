@@ -41,7 +41,7 @@
 
 1. 只改 `routing/data/strict-whitelist.json`，递增 `revision`；
 2. 运行 `python3 script/generate-strict-whitelist.py`；
-3. 运行 `python3 script/generate-strict-whitelist.py --check` 与 `./script/verify-routing.sh --offline`；
+3. 运行 `python3 script/generate-strict-whitelist.py --check` 与 `./script/verify-routing.sh --offline`。前者核对 Swift 名单和本地已有的生成文件；
 4. 同步更新 `README.md` 与本页的数量说明；
 5. 新候选先标记 `pending`，绑定 Wi-Fi 出口探测通过后再改为 `allow`。
 

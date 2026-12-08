@@ -19,6 +19,7 @@ enum RoutingStrictConfiguration {
         var rejects: [String] = []
         var proxies: [String] = []
         for rule in originalRules where !rule.hasPrefix("MATCH,") {
+            if RoutingLocalExceptions.contains(rule) { continue }
             var fields = rule.components(separatedBy: ",")
             let index = fields.count - (fields.last == "no-resolve" ? 2 : 1)
             if ["REJECT", "REJECT-DROP"].contains(fields[index]) { rejects.append(rule) }
@@ -40,25 +41,17 @@ enum RoutingStrictConfiguration {
         // They are emitted before every allowance, including the Apple exact list.
         let exclusions = RoutingStrictDomains.excludedSuffixes.map { "DOMAIN-SUFFIX,\($0),\(fallback)" } +
             RoutingStrictDomains.excludedHosts.map { "DOMAIN,\($0),\(fallback)" }
+        // Replace bootstrap rejections only after selecting a campus outlet.
+        let pinned = RoutingLocalExceptions.rules(target: campus)
         // The existing Apple preference overrides subscription Apple proxies only for these exact hosts.
         // Rejects, relay exclusions and explicit exclusions always win.
-        let effective = rejects + relayRules + exclusions + directApple + proxies + forcedApple + allow + ["MATCH,\(fallback)"]
+        let ipv6 = ["IP-CIDR6,::/0,REJECT,no-resolve"]
+        let protected = pinned + ipv6 + rejects + relayRules + exclusions
+        let effective = protected + directApple + proxies + forcedApple + allow + ["MATCH,\(fallback)"]
         out["rules"] = effective
         out["mode"] = "rule"
-        // A pure-IP TLS connection must not borrow a whitelisted SNI to reach an arbitrary address.
-        if var sniffer = out["sniffer"] as? [String: Any] {
-            sniffer["parse-pure-ip"] = false
-            out["sniffer"] = sniffer
-        }
-        // Strip TUN fields that would let selected traffic bypass the tunnel entirely.
-        if var tun = out["tun"] as? [String: Any] {
-            for key in ["route-exclude-address", "route-exclude-address-set",
-                        "include-uid", "include-uid-range", "exclude-uid", "exclude-uid-range",
-                        "include-package", "exclude-package", "include-android-user"] {
-                tun.removeValue(forKey: key)
-            }
-            out["tun"] = tun
-        }
+        // An untrusted HTTP Host or TLS SNI must not grant a direct route to an unrelated IP.
+        out["sniffer"] = ["enable": false, "parse-pure-ip": false]
 
         let upstream = online ? ["223.5.5.5#EZ-USB-DNS", "119.29.29.29#EZ-USB-DNS"] : ["223.5.5.5#REJECT"]
         var dns = out["dns"] as? [String: Any] ?? [:]
@@ -67,25 +60,33 @@ enum RoutingStrictConfiguration {
         // The school zone is resolved by the campus resolver for every host, not only the
         // hosts observed so far. A new `jw.` or `lib.` service would otherwise be unresolvable
         // while TUN is up, because public resolvers cannot answer an internal name.
-        let school: [String] = ["192.0.2.53#EZ-Campus"]
-        policy["campus.example"] = school
-        policy["+.campus.example"] = school
+        let school: [String] = ["10.61.10.10#EZ-Campus"]
+        policy["hzcu.edu.cn"] = school
+        policy["+.hzcu.edu.cn"] = school
         // Online public DNS stays on USB. Offline campus DNS has finite exact names only:
         // domain-keyword and child proxy exceptions can therefore be evaluated before granting DNS.
-        let hosts = RoutingStrictDomains.knownDNSHosts + (appleViaProxy ? [] : RoutingStrictDomains.apple)
-        for host in hosts where literalTarget(host, rules: effective) == campus {
-            if host == "campus.example" || host.hasSuffix(".campus.example") { continue }
-            if !online { policy[host] = ["223.5.5.5#EZ-Campus", "119.29.29.29#EZ-Campus"] }
+        if !online {
+            let hosts = RoutingStrictDomains.knownDNSHosts + (appleViaProxy ? [] : RoutingStrictDomains.apple)
+            let domainRules = effective.map { rule in
+                var fields = rule.components(separatedBy: ",")
+                if fields.count > 2 { fields[1] = fields[1].lowercased() }
+                return fields
+            }
+            for host in hosts where literalTarget(host.lowercased(), rules: domainRules) == campus {
+                if host == "hzcu.edu.cn" || host.hasSuffix(".hzcu.edu.cn") { continue }
+                policy[host] = ["223.5.5.5#EZ-Campus", "119.29.29.29#EZ-Campus"]
+            }
         }
+        dns["use-hosts"] = false
+        dns["use-system-hosts"] = false
         dns["nameserver-policy"] = policy
         dns["direct-nameserver-follow-policy"] = true
         out["dns"] = dns
         return out
     }
 
-    private static func literalTarget(_ host: String, rules: [String]) -> String? {
-        for rule in rules {
-            let f = rule.components(separatedBy: ",")
+    private static func literalTarget(_ host: String, rules: [[String]]) -> String? {
+        for f in rules {
             if f[0] == "MATCH" { return f[1] }
             if f[0] == "DOMAIN" && host == f[1] ||
                 f[0] == "DOMAIN-SUFFIX" && (host == f[1] || host.hasSuffix("." + f[1])) ||

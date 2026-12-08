@@ -4,6 +4,41 @@ import XCTest
 // The external controller is substituted to inject network changes and API failures.
 // Configuration generation and the actual coordinator remain production code.
 @MainActor final class RoutingCoordinatorTests: XCTestCase {
+    func testCleanRetryDrainsAfterPartialReloadAndThenBecomesReadOnly() async throws {
+        let controller = TestRoutingController()
+        let target = Data(#"{"tun":{"enable":true},"proxies":[{"name":"original"}],"rules":["MATCH,DIRECT"]}"#.utf8)
+        var pending = false
+        controller.closeFails = true
+        do {
+            try await ClashGeneratedProfile.restoreRuntime(target, controller: controller,
+                needsDrain: false, recordDrain: { pending = $0 }, validate: {})
+            XCTFail("A failed close must keep recovery pending")
+        } catch MihomoClientError.unavailable {}
+        XCTAssertTrue(pending)
+        controller.closeFails = false
+        controller.events.removeAll()
+        try await ClashGeneratedProfile.restoreRuntime(target, controller: controller,
+            needsDrain: pending, recordDrain: { pending = $0 }, validate: {})
+        XCTAssertFalse(pending)
+        XCTAssertEqual(controller.events, ["close", "flush"])
+        controller.events.removeAll()
+        try await ClashGeneratedProfile.restoreRuntime(target, controller: controller,
+            needsDrain: pending, recordDrain: { pending = $0 }, validate: {})
+        XCTAssertTrue(controller.events.isEmpty)
+    }
+
+    func testCleanExitRechecksWirelessBeforeReleasingRules() async throws {
+        let controller = TestRoutingController()
+        let target = Data(#"{"tun":{"enable":true},"proxies":[],"rules":["MATCH,DIRECT"]}"#.utf8)
+        do {
+            try await ClashGeneratedProfile.restoreRuntime(target, controller: controller,
+                needsDrain: false, recordDrain: { _ in XCTFail("No write authorized") },
+                validate: { throw ProfileSyncError.wireless })
+            XCTFail("Wireless change must interrupt restoration")
+        } catch ProfileSyncError.wireless {}
+        XCTAssertTrue(controller.events.isEmpty)
+    }
+
     func testBlocksAndClosesOldConnectionsBeforeOpeningUsb() async throws {
         let controller = TestRoutingController()
         let coordinator = make(controller)
@@ -18,6 +53,38 @@ import XCTest
         await coordinator.reconcile(); controller.events.removeAll()
         await coordinator.reconcile()
         XCTAssertTrue(controller.events.isEmpty)
+    }
+
+    func testForcedRecheckOfVerifiedUnchangedTargetDoesNotReloadOrDropConnections() async throws {
+        let controller = TestRoutingController(); let coordinator = make(controller)
+        await coordinator.reconcile(); controller.events.removeAll()
+        await coordinator.reconcile(force: true)
+        XCTAssertTrue(controller.events.isEmpty)
+        XCTAssertEqual(coordinator.state, .active)
+    }
+
+    func testLeavingConfirmedPolicyBlockDoesNotCloseConnectionsAgain() async throws {
+        let controller = TestRoutingController()
+        let holder = SnapshotHolder(.init(decision: .init(mode: .blocked, proxyInterface: nil, directInterface: nil), identity: "settling"))
+        let coordinator = RoutingCoordinator(controller: controller, loadBase: { try self.base() }, snapshot: { holder.value })
+        await coordinator.reconcile()
+        XCTAssertEqual(controller.appliedModes, [.blocked])
+        controller.events.removeAll()
+        holder.value = .init(decision: .init(mode: .usbHotspot, proxyInterface: "en5", directInterface: "en5"), identity: "ready")
+        await coordinator.reconcile()
+        XCTAssertEqual(controller.events, ["apply:usbHotspot"])
+        XCTAssertEqual(coordinator.applied, holder.value)
+    }
+
+    func testInvalidFirstTargetIsGeneratedBeforeTransitionBlock() async throws {
+        let controller = TestRoutingController()
+        let coordinator = RoutingCoordinator(controller: controller, loadBase: { try self.base() }, snapshot: {
+            .init(decision: .init(mode: .wifiHotspot, proxyInterface: "en0", directInterface: "en5"), identity: "invalid")
+        })
+        await coordinator.reconcile()
+        XCTAssertEqual(coordinator.state, .blockedAfterFailure)
+        XCTAssertEqual(controller.appliedModes, [.blocked])
+        XCTAssertTrue(coordinator.failureDescription?.hasPrefix("生成目标配置") == true)
     }
 
     func testReadOnlyAuditKeepsWebsiteControlsAvailableButDefersRequests() async throws {
@@ -81,6 +148,23 @@ import XCTest
         XCTAssertNil(coordinator.applied)
     }
 
+    func testActiveControllerLossReblocksBeforeRecoveringSameIdentity() async throws {
+        let controller = TestRoutingController()
+        let coordinator = make(controller)
+        await coordinator.reconcile()
+        controller.events.removeAll()
+        controller.unavailable = true
+        await coordinator.audit()
+        await coordinator.audit()
+        XCTAssertEqual(coordinator.state, .unprotected)
+        controller.unavailable = false
+        controller.liveConfiguration = nil
+        await coordinator.audit()
+        XCTAssertEqual(Array(controller.events.prefix(3)), ["apply:blocked", "close", "flush"])
+        XCTAssertEqual(coordinator.state, .active)
+        XCTAssertEqual(coordinator.applied?.decision.mode, .usbHotspot)
+    }
+
     func testInitialControllerRecoveryRetriesWithoutNetworkChange() async throws {
         let controller = TestRoutingController(); controller.unavailable = true
         let coordinator = make(controller)
@@ -131,6 +215,21 @@ import XCTest
         XCTAssertTrue(controller.appliedModes.isEmpty)
     }
 
+    func testInitialProfileSyncFailureCanUseEmergencyBlockAndKeepsOriginalError() async throws {
+        let controller = TestRoutingController()
+        let blocked = try RoutingConfiguration.make(baseJSON: base(),
+            decision: .init(mode: .blocked, proxyInterface: nil, directInterface: nil))
+        let coordinator = RoutingCoordinator(controller: controller, loadBase: { throw ProfileSyncError.stale },
+            emergencyBlock: { blocked }, snapshot: {
+                .init(decision: .init(mode: .usbHotspot, proxyInterface: "en5", directInterface: "en5"), identity: "usb")
+            })
+        await coordinator.reconcile(); await coordinator.audit()
+        XCTAssertEqual(coordinator.state, .blockedAfterFailure)
+        XCTAssertEqual(controller.events, ["apply:blocked", "close", "flush"])
+        XCTAssertTrue(coordinator.failureDescription?.contains(ProfileSyncError.stale.localizedDescription) == true)
+        XCTAssertEqual(controller.lastVerifiedConfiguration, blocked)
+    }
+
     func testNetworkChangedDuringBlockedReloadCannotOpenStaleWifiProxy() async throws {
         let controller = TestRoutingController()
         let holder = SnapshotHolder(RoutingSnapshot(decision: .init(mode: .wifiHotspot, proxyInterface: "en0", directInterface: "en0"), identity: "phone"))
@@ -147,8 +246,8 @@ import XCTest
         let coordinator = RoutingCoordinator(controller: controller, loadBase: { try self.base() }, snapshot: { holder.value })
         controller.afterTarget = { holder.value = .init(decision: .init(mode: .directOnly, proxyInterface: nil, directInterface: "en0"), identity: "campus") }
         await coordinator.reconcile()
-        // Cached revocation precedes the next transaction's freshly generated block.
-        XCTAssertEqual(controller.appliedModes, [.blocked, .wifiHotspot, .blocked, .blocked, .directOnly])
+        // The revoked target closes once. The next transaction reuses the verified block.
+        XCTAssertEqual(controller.appliedModes, [.blocked, .wifiHotspot, .blocked, .directOnly])
         XCTAssertEqual(coordinator.applied?.decision.mode, .directOnly)
     }
 
@@ -202,7 +301,7 @@ import XCTest
         await coordinator.reconcile()
         XCTAssertEqual(reads, 2)
         XCTAssertEqual(coordinator.applied, phone)
-        XCTAssertEqual(controller.appliedModes, [.blocked, .wifiHotspot, .blocked, .blocked, .wifiHotspot])
+        XCTAssertEqual(controller.appliedModes, [.blocked, .wifiHotspot, .blocked, .wifiHotspot])
     }
 
     func testTunDisabledDuringSelectionRestoreStopsWithoutReload() async throws {
@@ -218,7 +317,7 @@ import XCTest
         let controller = TestRoutingController(); let coordinator = make(controller)
         await coordinator.reconcile(); controller.appliedModes.removeAll(); controller.auditOK = false
         await coordinator.audit()
-        XCTAssertEqual(controller.appliedModes, [.blocked, .blocked, .usbHotspot])
+        XCTAssertEqual(controller.appliedModes, [.blocked, .usbHotspot])
     }
 
     func testActiveAuditRevokesChangedIdentityBeforeNextBaseRead() async throws {
@@ -284,7 +383,7 @@ import XCTest
         }
         controller.onVerifyStopped = { holder.value = phone }
         await coordinator.audit()
-        XCTAssertEqual(controller.appliedModes, [.blocked, .blocked, .wifiHotspot])
+        XCTAssertEqual(controller.appliedModes, [.blocked, .wifiHotspot])
         XCTAssertEqual(coordinator.applied, phone)
         XCTAssertEqual(coordinator.state, .active)
     }
@@ -292,7 +391,15 @@ import XCTest
     func testSameInterfaceNewNetworkIdentityStillClosesOldConnections() async throws {
         let controller = TestRoutingController()
         let holder = SnapshotHolder(RoutingSnapshot(decision: .init(mode: .wifiHotspot, proxyInterface: "en0", directInterface: "en0"), identity: "phone-a"))
-        let coordinator = RoutingCoordinator(controller: controller, loadBase: { try self.base() }, snapshot: { holder.value })
+        var reads = 0
+        let coordinator = RoutingCoordinator(controller: controller, loadBase: {
+            reads += 1
+            if reads == 2 {
+                XCTAssertEqual(controller.appliedModes, [.blocked])
+                XCTAssertEqual(Array(controller.events.suffix(3)), ["apply:blocked", "close", "flush"])
+            }
+            return try self.base()
+        }, snapshot: { holder.value })
         await coordinator.reconcile(); controller.appliedModes.removeAll()
         holder.value = .init(decision: holder.value.decision, identity: "phone-b")
         await coordinator.reconcile()
@@ -465,13 +572,18 @@ import XCTest
     func testFlappingLimitDoesNotTurnTunBackOnDuringCleanup() async throws {
         let controller = TestRoutingController()
         let counter = CounterHolder()
-        controller.onEveryApply = { if controller.appliedModes.count == 8 { controller.tunEnabled = false } }
+        var blockChecks = 0
+        controller.onVerifyTransition = {
+            blockChecks += 1
+            if blockChecks == 8 { controller.tunEnabled = false }
+        }
         let coordinator = RoutingCoordinator(controller: controller, loadBase: { try self.base() }, snapshot: {
             counter.value += 1
             return .init(decision: .init(mode: .usbHotspot, proxyInterface: "en5", directInterface: "en5"), identity: "flap-\(counter.value)")
         })
         await coordinator.reconcile()
-        XCTAssertEqual(controller.appliedModes.count, 8)
+        XCTAssertEqual(blockChecks, 8)
+        XCTAssertEqual(controller.appliedModes, [.blocked])
         XCTAssertEqual(coordinator.state, .paused)
     }
 
@@ -533,11 +645,11 @@ import XCTest
     var failMode: RoutingMode?; var unavailable = false; var auditOK = true
     var closeFails = false
     var onVerify: (() async -> Void)?
+    var onVerifyTransition: (() -> Void)?
     var onVerifyStopped: (() -> Void)?
     var onRestore: (() async -> Void)?
     var onRestoreStopped: (() -> Void)?
     var onFlush: (() -> Void)?
-    var onEveryApply: (() -> Void)?
     var afterBlock: (() -> Void)?; var afterTarget: (() -> Void)?
     func apply(configuration: Data) async throws {
         if unavailable { throw MihomoClientError.unavailable }
@@ -547,7 +659,7 @@ import XCTest
         events.append("apply:" + mode.rawValue)
         if mode == failMode { throw MihomoClientError.response(500) }
         liveConfiguration = configuration
-        appliedModes.append(mode); onEveryApply?()
+        appliedModes.append(mode)
         if mode == .blocked { afterBlock?(); afterBlock = nil }
         else { afterTarget?(); afterTarget = nil }
     }
@@ -573,6 +685,13 @@ import XCTest
             onVerifyStopped?(); onVerifyStopped = nil; return false
         }
         if !auditOK { auditOK = true; return false }
+        let matches = liveConfiguration == configuration
+        if matches { lastVerifiedConfiguration = configuration }
+        return matches
+    }
+    func verifyTransitionBlock(configuration: Data) async throws -> Bool {
+        if unavailable { throw MihomoClientError.unavailable }
+        onVerifyTransition?()
         let matches = liveConfiguration == configuration
         if matches { lastVerifiedConfiguration = configuration }
         return matches

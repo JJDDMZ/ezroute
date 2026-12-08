@@ -104,7 +104,7 @@ final class RoutingTests: XCTestCase {
         XCTAssertEqual(nodes.first?["mptcp"] as? Bool, false)
         XCTAssertEqual(nodes.first(where: { $0["name"] as? String == "EZ-Campus" })?["interface-name"] as? String, "en0")
         let rules = try XCTUnwrap(output["rules"] as? [String])
-        XCTAssertEqual(rules.first, "IP-CIDR,192.0.2.10/32,EZ-Campus,no-resolve")
+        XCTAssertEqual(rules.first, "IP-CIDR,10.61.190.8/32,EZ-Campus,no-resolve")
         XCTAssertEqual(rules.last, "MATCH,Proxy")
         XCTAssertTrue(rules.contains("DOMAIN-SUFFIX,bilibili.com,EZ-Campus"), "订阅自带的直连规则不能丢")
         XCTAssertEqual(rules.filter { $0.hasPrefix("DOMAIN-SUFFIX,bilibili.com,") }.count, 1, "不能重复注入")
@@ -119,6 +119,76 @@ final class RoutingTests: XCTestCase {
             XCTAssertTrue((output["proxies"] as! [[String: Any]]).allSatisfy {
                 $0["interface-name"] as? String == decision.proxyInterface
             })
+        }
+    }
+
+    func testOfflineBootstrapRevalidatesAndRebindsSavedSubscription() throws {
+        var envelope: [String: Any] = ["ez-switch-bootstrap-version": 1, "tun": ["enable": true],
+            "proxies": [], "proxy-groups": [], "rules": ["MATCH,REJECT"], "ez-switch-offline-base": fixture]
+        let decision = RoutingDecision(mode: .split, proxyInterface: "en8", directInterface: "en0", strictProtection: true)
+        func render() throws -> [String: Any] {
+            let data = try RoutingConfiguration.make(baseJSON: JSONSerialization.data(withJSONObject: envelope),
+                                                     decision: decision)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+        let result = try render()
+        XCTAssertNil(result["ez-switch-offline-base"])
+        XCTAssertEqual((result["rules"] as? [String])?.last, "MATCH,Proxy")
+        let nodes = try XCTUnwrap(result["proxies"] as? [[String: Any]])
+        XCTAssertEqual(nodes.first?["interface-name"] as? String, "en8")
+        var unsafe = fixture
+        unsafe["proxy-groups"] = [["name": "Proxy", "type": "select", "proxies": ["Node", "DIRECT"]]]
+        envelope["ez-switch-offline-base"] = unsafe
+        XCTAssertThrowsError(try render())
+    }
+
+    func testEmergencyBlockUsesOnlyLocalSettingsEvenWithAnInvalidSubscription() throws {
+        let source: [String: Any] = [
+            "tun": ["enable": true, "exclude-interface": ["en0"], "auto-route": false] as [String: Any],
+            "mixed-port": 7897, "external-controller-unix": "/tmp/fixture.sock", "secret": "fixture",
+            "mode": "global", "rules": ["MATCH,DIRECT"], "proxies": "invalid",
+            "proxy-providers": ["remote": ["type": "http"]], "rule-providers": ["remote": [:] as [String: Any]],
+            "listeners": ["unsafe"], "tunnels": ["unsafe"], "hosts": ["unsafe": "127.0.0.1"],
+            "external-ui-url": "https://example.invalid", "ntp": ["enable": true],
+            "dns": ["fallback": ["system"]], "ez-switch-offline-base": ["invalid"]]
+        let data = try RoutingConfiguration.emergencyBlock(generated: JSONSerialization.data(withJSONObject: source))
+        let block = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(block["mixed-port"] as? Int, 7897)
+        XCTAssertEqual(block["secret"] as? String, "fixture")
+        XCTAssertEqual(block["external-controller-unix"] as? String, "/tmp/fixture.sock")
+        XCTAssertEqual(block["rules"] as? [String], ["MATCH,REJECT"])
+        XCTAssertEqual((block["proxies"] as? [Any])?.count, 0)
+        XCTAssertEqual((block["proxy-groups"] as? [Any])?.count, 0)
+        for key in ["proxy-providers", "rule-providers", "listeners", "tunnels", "hosts",
+                    "external-ui-url", "ntp", "ez-switch-offline-base"] { XCTAssertNil(block[key], key) }
+        XCTAssertNil((block["tun"] as? [String: Any])?["exclude-interface"])
+        let dns = try XCTUnwrap(block["dns"] as? [String: Any])
+        XCTAssertNil(dns["fallback"])
+        XCTAssertEqual(dns["nameserver"] as? [String], ["223.5.5.5#REJECT"])
+    }
+
+    func testEmergencyBlockRequiresExplicitlyEnabledTunnel() throws {
+        for json in ["{}", #"{"tun":{"enable":false}}"#, #"{"tun":{"enable":1}}"#,
+                     #"{"tun":{"enable":"true"}}"#] {
+            XCTAssertThrowsError(try RoutingConfiguration.emergencyBlock(generated: Data(json.utf8)))
+        }
+    }
+
+    func testEveryManagedProxyModeReplacesLegacyTunnelBypasses() throws {
+        var base = fixture
+        base["tun"] = ["enable": true, "auto-route": false, "route-exclude-address": ["::/0"]] as [String: Any]
+        base["ipv6"] = false
+        for decision in [split, .init(mode: .usbHotspot, proxyInterface: "en5", directInterface: "en5"),
+                         .init(mode: .wifiHotspot, proxyInterface: "en0", directInterface: "en0"),
+                         .init(mode: .blocked, proxyInterface: nil, directInterface: nil)] {
+            let data = try RoutingConfiguration.make(baseJSON: JSONSerialization.data(withJSONObject: base), decision: decision)
+            let output = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let tun = try XCTUnwrap(output["tun"] as? [String: Any])
+            XCTAssertEqual(output["ez-switch-verify-tun"] as? Bool, true)
+            XCTAssertEqual(output["ipv6"] as? Bool, true)
+            XCTAssertEqual(tun["auto-route"] as? Bool, true)
+            XCTAssertEqual(tun["strict-route"] as? Bool, true)
+            XCTAssertNil(tun["route-exclude-address"])
         }
     }
 
@@ -166,7 +236,7 @@ final class RoutingTests: XCTestCase {
         let data = try RoutingConfiguration.make(baseJSON: JSONSerialization.data(withJSONObject: base), decision: split)
         let output = try JSONSerialization.jsonObject(with: data) as! [String: Any]
         let rules = try XCTUnwrap(output["rules"] as? [String])
-        XCTAssertEqual(rules.first, "IP-CIDR,192.0.2.10/32,EZ-Campus,no-resolve")
+        XCTAssertEqual(rules.first, "IP-CIDR,10.61.190.8/32,EZ-Campus,no-resolve")
         XCTAssertEqual(rules.last, "MATCH,Proxy")
         XCTAssertFalse(rules.contains { $0.hasPrefix("GEOIP,") }, "IP 归属类规则不能用来授权直连")
         XCTAssertFalse(rules.contains { $0.hasPrefix("PROCESS-NAME,") })
@@ -180,7 +250,7 @@ final class RoutingTests: XCTestCase {
     func testKnownLabAddressHasPriorityOverSubscriptionProxyRules() throws {
         let output = try transformed(split)
         let rules = try XCTUnwrap(output["rules"] as? [String])
-        XCTAssertEqual(rules.first, "IP-CIDR,192.0.2.10/32,EZ-Campus,no-resolve")
+        XCTAssertEqual(rules.first, "IP-CIDR,10.61.190.8/32,EZ-Campus,no-resolve")
         XCTAssertEqual(rules.last, "MATCH,Proxy")
         let campus = (output["proxies"] as? [[String: Any]])?.first { $0["name"] as? String == "EZ-Campus" }
         XCTAssertEqual(campus?["interface-name"] as? String, "en0")
@@ -190,7 +260,9 @@ final class RoutingTests: XCTestCase {
         for decision in [RoutingDecision(mode: .usbHotspot, proxyInterface: "en5", directInterface: "en5"),
                          RoutingDecision(mode: .wifiHotspot, proxyInterface: "en0", directInterface: "en0")] {
             let output = try transformed(decision)
-            XCTAssertEqual((output["rules"] as? [String])?.first, "IP-CIDR,192.0.2.10/32,REJECT,no-resolve")
+            XCTAssertEqual((output["rules"] as? [String])?.first, "IP-CIDR,10.61.190.8/32,REJECT,no-resolve")
+            XCTAssertEqual((output["rules"] as? [String])?.dropFirst(2).first, "IP-CIDR,10.65.158.22/32,REJECT,no-resolve")
+            XCTAssertEqual((output["rules"] as? [String])?.dropFirst().first, "IP-CIDR,10.69.255.190/32,REJECT,no-resolve")
         }
     }
 
@@ -199,9 +271,9 @@ final class RoutingTests: XCTestCase {
             let output = try transformed(decision)
             let dns = try XCTUnwrap(output["dns"] as? [String: Any])
             let policy = try XCTUnwrap(dns["nameserver-policy"] as? [String: [String]])
-            XCTAssertEqual(policy["+.campus.example"], ["192.0.2.53#EZ-Campus"])
-            XCTAssertEqual(policy["campus.example"], ["192.0.2.53#EZ-Campus"])
-            XCTAssertEqual(Set(policy.keys), ["+.campus.example", "campus.example"])
+            XCTAssertEqual(policy["+.hzcu.edu.cn"], ["10.61.10.10#EZ-Campus"])
+            XCTAssertEqual(policy["hzcu.edu.cn"], ["10.61.10.10#EZ-Campus"])
+            XCTAssertEqual(Set(policy.keys), ["+.hzcu.edu.cn", "hzcu.edu.cn"])
             // Under fake-ip the client never sees a real address: the direct outbound
             // resolves the name again at dial time, and that lookup only honours
             // nameserver-policy when this flag is set.
@@ -225,7 +297,7 @@ final class RoutingTests: XCTestCase {
         for decision in [split, wifiHotspot] {
             let output = try transformed(decision)
             let rules = try XCTUnwrap(output["rules"] as? [String])
-            XCTAssertTrue(rules.first?.hasPrefix("IP-CIDR,192.0.2.10/32,") == true, "实验地址那条必须仍在最前")
+            XCTAssertTrue(rules.first?.hasPrefix("IP-CIDR,10.61.190.8/32,") == true, "实验地址那条必须仍在最前")
             let catchAll = try XCTUnwrap(rules.firstIndex { $0.hasPrefix("MATCH,") })
             XCTAssertEqual(catchAll, rules.count - 1)
             for domain in ["xiaohongshu.com", "xhscdn.com", "deepseek.com", "weixinbridge.com", "cn.bing.com"] {

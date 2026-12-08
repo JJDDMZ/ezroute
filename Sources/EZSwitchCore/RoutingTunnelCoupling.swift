@@ -21,6 +21,7 @@ public struct RoutingTunnelCoupling: Equatable, Sendable {
     /// The controller reported the tunnel off. `wasEnabled` is the switch state the
     /// coordinator forced off; only that case arms a restore.
     public mutating func tunnelWentOff(wasEnabled: Bool) {
+        previousTunnel = false
         guard wasEnabled else { return }
         suspended = true
         owed = true

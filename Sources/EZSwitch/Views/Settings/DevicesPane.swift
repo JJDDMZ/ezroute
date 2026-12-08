@@ -22,7 +22,7 @@ struct DevicesPane: View {
                         Text("\(phone.name) · \(phone.id.suffix(6))").tag(phone.id)
                     }
                 }
-                .disabled(routing.changingEnabled || routing.routingState == .switching || model.quitting)
+                .disabled(!routing.canManage || routing.recoveryPending || routing.routingState == .switching || model.quitting)
                 Text("支持 iPhone、随身 Wi-Fi 和其他 USB 供网设备。连接后，选择用于代理的 USB 出口。")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -33,19 +33,19 @@ struct DevicesPane: View {
                         Label(hotspot.displayName, systemImage: "wifi").lineLimit(1)
                         Spacer()
                         Button("移除", role: .destructive) { routing.remove(hotspot.id) }
-                            .disabled(!routing.controllerOwned)
+                            .disabled(!routing.canManage || routing.recoveryPending)
                     }
                 }
                 Button("信任当前无线连接…") {
                     strictCandidate = false
                     routing.refresh(); candidate = routing.pendingRegistration; confirming = candidate != nil
-                }.disabled(!routing.reading.registrationAllowed || !routing.controllerOwned)
+                }.disabled(!routing.reading.registrationAllowed || !routing.canManage || routing.recoveryPending)
                 Text("可添加手机热点或随身 Wi-Fi。按名称和安全类型匹配，改名后需重新添加；请使用独有名称。")
                     .font(.caption).foregroundStyle(.secondary)
                 if !routing.feedback.isEmpty { Text(routing.feedback).font(.caption).foregroundStyle(.secondary) }
             }
             Section("严格保护的无线连接") {
-                if !routing.controllerOwned {
+                if !routing.canManage || routing.recoveryPending {
                     Text("另一个 EZ Route 实例正在控制路由。本窗口只能查看，不能添加或移除保护。")
                         .font(.caption).foregroundStyle(.orange)
                 }
@@ -59,17 +59,17 @@ struct DevicesPane: View {
                         Label(network.displayName, systemImage: "wifi.exclamationmark").lineLimit(1)
                         Spacer()
                         Button("移除", role: .destructive) { removingStrict = network }
-                            .disabled(!routing.controllerOwned)
+                            .disabled(!routing.canManage || routing.recoveryPending)
                     }
                 }
                 Button("严格保护当前无线连接…") {
                     strictCandidate = true
                     routing.refresh(); candidate = routing.pendingStrictRegistration; confirming = candidate != nil
                 }.disabled(!routing.reading.strictRegistrationAllowed || routing.changingEnabled
-                           || model.quitting || !routing.controllerOwned)
-                Text("适合校园网，支持企业认证。只有固定名单内的目标可以直连；其余目标使用 USB，USB 不可用时阻断。停用自动路由和正常退出会保留限制，需保持 Clash 的 TUN 开启。")
+                           || model.quitting || !routing.canManage || routing.recoveryPending)
+                Text("适合校园网，支持企业认证。只有固定名单内的目标可以直连；其余目标使用 USB，USB 不可用时阻断。校园网认证、实验室和 EBox SSH 服务器按固定地址经 Wi-Fi 直连。停用自动路由和正常退出会保留限制，需保持 Clash 的 TUN 开启。")
                     .font(.caption).foregroundStyle(.secondary)
-                Text("Apple 走代理开关同样有效：开启时 Apple 使用 USB；关闭时仅 Apple 白名单主机可直连。按无线名称识别，修改名称后需重新添加。")
+                Text("严格保护按无线名称识别。公寓和校园使用不同名称时，请分别登记。菜单中的 Apple 选项决定名单内的 Apple 服务能否直连。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("无线连接识别权限") {
@@ -77,6 +77,10 @@ struct DevicesPane: View {
                 Button("允许读取 Wi-Fi 名称") { routing.requestIdentityPermission() }
                 Text("定位权限用于读取 Wi-Fi 名称；位置不采集、不保存。")
                     .font(.caption).foregroundStyle(.secondary)
+                if !routing.strictRegistrations.isEmpty && !routing.identityAuthorized {
+                    Text("读不到 Wi-Fi 名称时，只允许使用 USB。没有可用 USB 时阻断请求。")
+                        .font(.caption).foregroundStyle(.orange)
+                }
             }
             Section("连接状态") {
                 LabeledContent("USB 网络设备", value: "\(model.snapshot.devices.count) 台")
@@ -97,7 +101,7 @@ struct DevicesPane: View {
                 candidate = nil
             }
         } message: {
-            Text(strictCandidate ? "将“\(candidate?.displayName ?? "")”加入严格保护。该网络只允许白名单直连，名单外目标不会在 USB 缺失时改走此网络。" :
+            Text(strictCandidate ? "将“\(candidate?.displayName ?? "")”加入严格保护。该网络只允许白名单直连，名单外目标不会在 USB 缺失时改走此网络。校园网认证、实验室和 EBox SSH 服务器仍经 Wi-Fi 直连。" :
                 "信任“\(candidate?.displayName ?? "")”后，自动路由会通过该无线连接访问代理。请添加你信任的手机热点或随身 Wi-Fi。")
         }
         .alert("移除严格保护？", isPresented: Binding(get: { removingStrict != nil }, set: { if !$0 { removingStrict = nil } })) {

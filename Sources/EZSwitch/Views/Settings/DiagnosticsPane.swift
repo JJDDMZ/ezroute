@@ -88,8 +88,8 @@ struct DiagnosticsPane: View {
                     }
                     Spacer()
                 }
-                if !routing.websiteTestControlsAvailable && !websiteTests.running {
-                    Text("先开启 Clash TUN 和自动路由，再开始检查。")
+                if !websiteTests.running, let reason = routing.websiteTestUnavailableReason {
+                    Text(reason)
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 if !websiteTests.report.summary.isEmpty {

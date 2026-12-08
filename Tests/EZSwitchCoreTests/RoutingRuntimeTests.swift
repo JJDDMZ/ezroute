@@ -12,6 +12,49 @@ final class RoutingRuntimeTests: XCTestCase {
             rules: JSONSerialization.data(withJSONObject: ["rules": [["type": "Match", "payload": "", "proxy": "Proxy"]]])))
     }
     func testCorrectRoutingAndTunAreAccepted() throws { XCTAssertTrue(try matches()) }
+    func testManagedTunnelRejectsVisibleCaptureDrift() throws {
+        var expected = config
+        expected["ez-switch-verify-tun"] = true
+        let tun: [String: Any] = ["enable": true, "auto-route": true, "strict-route": true,
+            "auto-detect-interface": false, "dns-hijack": ["tcp://any:53", "any:53"],
+            "inet6-address": ["fd00::1/126"], "route-exclude-address": NSNull()]
+        var live = general
+        live["ipv6"] = true
+        live["tun"] = tun
+        XCTAssertTrue(try matches(configuration: expected, general: live))
+        live["ipv6"] = false
+        XCTAssertFalse(try matches(configuration: expected, general: live))
+        live["ipv6"] = true
+        for key in ["inet6-address", "auto-detect-interface", "strict-route", "dns-hijack"] {
+            live["tun"] = tun.filter { $0.key != key }
+            XCTAssertFalse(try matches(configuration: expected, general: live), key)
+        }
+        let changes: [String: Any] = ["auto-route": false, "strict-route": false,
+            "auto-detect-interface": true, "dns-hijack": ["any:53"], "inet6-address": [String](),
+            "route-exclude-address": ["::/0"], "include-interface": ["en5"]]
+        for (key, value) in changes {
+            var altered = tun
+            altered[key] = value
+            live["tun"] = altered
+            XCTAssertFalse(try matches(configuration: expected, general: live), key)
+        }
+    }
+
+    // API shape observed on an isolated Mihomo v1.19.33 with TUN disabled.
+    func testIPv6RuleAndUnboundDirectAdapterMatchCoreRepresentation() throws {
+        let expected: [String: Any] = ["mode": "rule", "tun": ["enable": false],
+            "proxies": [["name": "Synthetic", "type": "direct"]], "proxy-groups": [],
+            "rules": ["IP-CIDR6,::/0,REJECT,no-resolve", "MATCH,REJECT"]]
+        let actual: [String: Any] = ["mode": "rule", "tun": ["enable": false], "interface-name": ""]
+        let adapters = ["Synthetic": ["type": "Direct", "interface": "", "dialer-proxy": ""]]
+        var rules: [[String: Any]] = [
+            ["type": "IPCIDR", "payload": "::/0", "proxy": "REJECT", "extra": ["disabled": false]],
+            ["type": "Match", "payload": "", "proxy": "REJECT"]]
+        XCTAssertTrue(try matches(configuration: expected, general: actual, proxies: adapters, rules: rules))
+        rules[0]["extra"] = ["disabled": true]
+        XCTAssertFalse(try matches(configuration: expected, general: actual, proxies: adapters, rules: rules))
+    }
+
     func testExplicitlyDisabledTunnelCanBeAuditedWithoutEnablingIt() throws {
         var expected = config; expected["tun"] = ["enable": false]
         var actual = general; actual["tun"] = ["enable": false]
@@ -36,6 +79,17 @@ final class RoutingRuntimeTests: XCTestCase {
         XCTAssertFalse(try matches(general: runtime))
         XCTAssertFalse(try matches(rules: [["type": "Match", "payload": "", "proxy": "DIRECT"]]))
     }
+    func testGeoIPAcceptsCanonicalCaseButStillChecksCountryAndTarget() throws {
+        var expected = config
+        expected["rules"] = ["GEOIP,CN,Proxy,no-resolve"]
+        func check(_ country: String, _ target: String) throws -> Bool {
+            try matches(configuration: expected, rules: [["type": "GeoIP", "payload": country, "proxy": target]])
+        }
+        XCTAssertTrue(try check("cn", "Proxy"))
+        XCTAssertFalse(try check("us", "Proxy"))
+        XCTAssertFalse(try check("cn", "DIRECT"))
+    }
+
     func testDirectFallbackInProxyGroupIsRejected() throws {
         var changed = proxies; changed["Proxy"]?["all"] = ["Node", "DIRECT"]
         XCTAssertFalse(try matches(proxies: changed))

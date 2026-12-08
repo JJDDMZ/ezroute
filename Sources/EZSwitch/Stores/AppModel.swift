@@ -75,6 +75,10 @@ final class AppModel {
         notificationStatus = await notifications.authorizationDescription()
     }
 
+    func disableLoginItem() throws {
+        if SMAppService.mainApp.status != .notRegistered { try SMAppService.mainApp.unregister() }
+    }
+
     func setLoginEnabled(_ value: Bool) {
         do {
             if value { try SMAppService.mainApp.register() }

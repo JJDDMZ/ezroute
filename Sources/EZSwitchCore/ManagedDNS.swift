@@ -13,7 +13,11 @@ public struct DNSService {
     func service(for interface: String) throws -> DNSService
     func service(id: String) throws -> DNSService?
     /// Compare the entire configuration under a preferences lock before writing.
-    func replace(_ service: DNSService, with configuration: Data?) throws
+    func replace(_ service: DNSService, with configuration: Data?, reason: DNSChangeReason) throws
+}
+
+public enum DNSChangeReason: String {
+    case takeover, baselineRestored, tunnelAddressChanged, retryApply, outletChanged, tunnelDisabled, controllerUnavailable, restore
 }
 
 public enum ManagedDNSError: Error, LocalizedError {
@@ -25,7 +29,7 @@ public enum ManagedDNSError: Error, LocalizedError {
         case .writeFailed: "无法应用或恢复网络 DNS。请允许网络设置授权后重试。"
         case .invalidTunnel: "无法确定 Clash 的 TUN DNS 地址，未修改系统 DNS。"
         case .invalidJournal: "DNS 恢复记录无法读取，已保留记录和当前设置。"
-        case .authorizationDenied: "未获得 DNS 网络设置授权。请允许授权后重新开启自动路由或点击检查路由。"
+        case .authorizationDenied: "未获得 DNS 网络设置授权。请允许授权后重新开启自动路由或使用修复路由。"
         }
     }
 }
@@ -40,6 +44,9 @@ public enum ManagedDNSError: Error, LocalizedError {
         let interface: String
         let original: Data?
         let installed: Data
+        let previousInstalled: Data?
+        let applyPending: Bool?
+        var reclaimedBaseline: Bool? = nil
     }
     private let backend: any ManagedDNSBackend
     private let journalURL: URL
@@ -47,47 +54,85 @@ public enum ManagedDNSError: Error, LocalizedError {
     public init(backend: any ManagedDNSBackend, journalURL: URL) {
         self.backend = backend; self.journalURL = journalURL
     }
-    public func synchronize(interface: String?, address: String?) throws {
+    public func synchronize(interface: String?, address: String?, afterVerifiedTransition: Bool = false,
+                            afterControllerRestart: Bool = false) throws {
         guard let interface, let address else { try restore(); return }
         guard RoutingPolicy.validInterface(interface), TunnelDNSAddress.validIPv4(address) else { throw ManagedDNSError.invalidTunnel }
         if let record = try load() {
             if record.interface != interface {
-                try restore()
+                try restore(reason: .outletChanged)
             } else {
                 guard let current = try backend.service(id: record.serviceID), current.interface == interface else {
                     throw ManagedDNSError.serviceUnavailable
                 }
-                guard Self.equivalent(current.configuration, record.installed) else { throw ManagedDNSError.changedExternally }
                 let wanted = try Self.replacingServers(in: record.original, with: address)
-                if Self.equivalent(record.installed, wanted) { return }
-                // A changed TUN subnet must preserve the very first original settings.
-                try restore()
+                let matchesInstalled = Self.equivalent(current.configuration, record.installed)
+                // A reload can return USB DNS to its exact pre-takeover settings.
+                // A separately observed controller outage can grant one new attempt.
+                if afterVerifiedTransition, !matchesInstalled, record.applyPending == false,
+                   (record.reclaimedBaseline != true || afterControllerRestart),
+                   Self.equivalent(current.configuration, record.original) {
+                    let pending = Record(version: 1, serviceID: current.id, interface: interface,
+                                         original: record.original, installed: wanted,
+                                         previousInstalled: current.configuration, applyPending: true,
+                                         reclaimedBaseline: true)
+                    try apply(pending, to: current, reason: .baselineRestored, prior: record)
+                    return
+                }
+                guard matchesInstalled || (record.applyPending == true &&
+                    Self.equivalent(current.configuration, record.previousInstalled ?? record.original)) else {
+                    throw ManagedDNSError.changedExternally
+                }
+                if Self.equivalent(record.installed, wanted) {
+                    guard record.applyPending == true else { return }
+                    try apply(record, to: current, reason: .retryApply, prior: record)
+                } else {
+                    // Keep the first original settings and replace the old TUN address in one write.
+                    let pending = Record(version: 1, serviceID: current.id, interface: interface,
+                                         original: record.original, installed: wanted,
+                                         previousInstalled: current.configuration, applyPending: true,
+                                         reclaimedBaseline: record.reclaimedBaseline)
+                    try apply(pending, to: current, reason: .tunnelAddressChanged, prior: record)
+                }
+                return
             }
         }
         let service = try backend.service(for: interface)
         let installed = try Self.replacingServers(in: service.configuration, with: address)
+        let needsWrite = !Self.equivalent(installed, service.configuration)
         let record = Record(version: 1, serviceID: service.id, interface: service.interface,
-                            original: service.configuration, installed: installed)
+                            original: service.configuration, installed: installed,
+                            previousInstalled: nil, applyPending: needsWrite)
+        if needsWrite { try apply(record, to: service, reason: .takeover, prior: nil) }
+        else { try save(record) }
+    }
+    private func apply(_ record: Record, to service: DNSService, reason: DNSChangeReason, prior: Record?) throws {
         try save(record)
-        do { try backend.replace(service, with: installed) }
+        do { try backend.replace(service, with: record.installed, reason: reason) }
         catch ManagedDNSError.authorizationDenied {
-            // This error is reserved for a rejected authorization *before* any
-            // system write. There is no DNS change to restore in this case.
-            try FileManager.default.removeItem(at: journalURL)
+            // Authorization can fail before this write while a previous write still needs recovery.
+            if let prior { try save(prior) }
+            else { try FileManager.default.removeItem(at: journalURL) }
             throw ManagedDNSError.authorizationDenied
         }
         guard let actual = try backend.service(id: service.id), actual.interface == service.interface,
-              Self.equivalent(actual.configuration, installed) else { throw ManagedDNSError.writeFailed }
+              Self.equivalent(actual.configuration, record.installed) else { throw ManagedDNSError.writeFailed }
+        try save(Record(version: 1, serviceID: record.serviceID, interface: record.interface,
+                        original: record.original, installed: record.installed,
+                        previousInstalled: nil, applyPending: false, reclaimedBaseline: record.reclaimedBaseline))
     }
-    public func restore() throws {
+    public func restore(reason: DNSChangeReason = .restore) throws {
         guard let record = try load() else { return }
         if let current = try backend.service(id: record.serviceID) {
             guard current.interface == record.interface else { throw ManagedDNSError.serviceUnavailable }
-            if Self.equivalent(current.configuration, record.installed) || Self.equivalent(current.configuration, record.original) {
+            let installedWasOriginal = record.applyPending == false && Self.equivalent(record.installed, record.original)
+            if !installedWasOriginal && (Self.equivalent(current.configuration, record.installed) ||
+                Self.equivalent(current.configuration, record.original) ||
+                (record.applyPending == true && Self.equivalent(current.configuration, record.previousInstalled ?? record.original))) {
                 // Commit and ApplyChanges are separate macOS operations. Even
                 // when saved preferences are already original, re-apply them:
                 // an earlier restore may have committed but failed to notify.
-                try backend.replace(current, with: record.original)
+                try backend.replace(current, with: record.original, reason: reason)
                 guard let actual = try backend.service(id: record.serviceID), actual.interface == record.interface,
                       Self.equivalent(actual.configuration, record.original) else { throw ManagedDNSError.writeFailed }
             }

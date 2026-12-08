@@ -6,7 +6,10 @@ import EZSwitchCore
     func tunnelEnabled() async throws -> Bool {
         let data = try await client.read(path: "/configs")
         let config = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-        return (config?["tun"] as? [String: Any])?["enable"] as? Bool == true
+        guard let enabled = (config?["tun"] as? [String: Any])?["enable"] as? Bool else {
+            throw MihomoClientError.malformed
+        }
+        return enabled
     }
     func apply(configuration: Data) async throws { try await client.apply(configuration: configuration) }
     func closeConnections() async throws { try await client.closeConnections() }

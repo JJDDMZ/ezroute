@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 public enum RoutingConfigurationError: Error, LocalizedError {
@@ -13,10 +14,10 @@ public enum RoutingConfigurationError: Error, LocalizedError {
 public enum RoutingConfiguration {
     private static let campus = "EZ-Campus"
     private static let dnsNode = "EZ-USB-DNS"
-    /// Campus resolver for school-internal names; 192.0.2.53 is the DHCP secondary
-    /// and the only one that answers. 192.0.2.54 is silent and intentionally unused.
-    private static let campusDNS = "192.0.2.53"
-    private static let schoolDomain = "campus.example"
+    /// Campus resolver for school-internal names; 10.61.10.10 is the DHCP secondary
+    /// and the only one that answers. 10.62.164.14 is silent and intentionally unused.
+    private static let campusDNS = "10.61.10.10"
+    private static let schoolDomain = "hzcu.edu.cn"
     private static let supported = Set(["trojan", "vmess", "vless", "ss", "ssr", "http", "socks5", "snell"])
 
     /// `appleViaProxy` 为真时放弃注入苹果直连规则,让订阅的苹果服务代理规则接管——
@@ -24,8 +25,20 @@ public enum RoutingConfiguration {
     public static func make(baseJSON: Data, decision: RoutingDecision,
                             appleViaProxy: Bool = false) throws -> Data {
         try validate(decision)
-        guard var out = try JSONSerialization.jsonObject(with: baseJSON) as? [String: Any],
-              var nodes = out["proxies"] as? [[String: Any]],
+        guard var out = try JSONSerialization.jsonObject(with: baseJSON) as? [String: Any] else {
+            throw RoutingConfigurationError.unsupported
+        }
+        if let saved = out.removeValue(forKey: "ez-switch-offline-base") {
+            guard let base = saved as? [String: Any],
+                  out["ez-switch-bootstrap-version"] as? Int == 1,
+                  out["rules"] as? [String] == ["MATCH,REJECT"],
+                  (out["proxies"] as? [Any])?.isEmpty == true,
+                  (out["proxy-groups"] as? [Any])?.isEmpty == true else {
+                throw RoutingConfigurationError.unsupported
+            }
+            for key in ["proxies", "proxy-groups", "rules", "interface-name"] { out[key] = base[key] }
+        }
+        guard var nodes = out["proxies"] as? [[String: Any]],
               let groups = out["proxy-groups"] as? [[String: Any]],
               let rules = out["rules"] as? [String], !rules.isEmpty else { throw RoutingConfigurationError.unsupported }
         if decision.mode != .blocked, out["ez-switch-bootstrap-error"] != nil {
@@ -69,6 +82,15 @@ public enum RoutingConfiguration {
                 throw RoutingConfigurationError.unsupported
             }
         }
+        // Keep explicit members only. Filtering an entire group can trigger an implicit direct fallback.
+        out["proxy-groups"] = groups.map { group in
+            var sanitized = group
+            for key in ["filter", "exclude-filter", "exclude-type", "interface-name", "routing-mark",
+                        "dialer-proxy", "use", "include-all", "include-all-proxies", "include-all-providers"] {
+                sanitized.removeValue(forKey: key)
+            }
+            return sanitized
+        }
         let ruleTypes = Set(["DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX", "GEOSITE", "GEOIP", "IP-CIDR", "IP-CIDR6", "IP-ASN", "SRC-IP-CIDR", "DST-PORT", "SRC-PORT", "PROCESS-NAME", "PROCESS-PATH", "NETWORK"])
         for rule in rules {
             let fields = rule.components(separatedBy: ",")
@@ -96,29 +118,21 @@ public enum RoutingConfiguration {
             "sniff": ["HTTP": ["ports": [80, 8080]], "TLS": ["ports": [443, 8443]], "QUIC": ["ports": [443, 8443]]]] as [String: Any]
 
         if decision.mode == .blocked {
-            out["mode"] = "rule"; out["rules"] = ["MATCH,REJECT"]
-            out["proxies"] = [[String: Any]](); out["proxy-groups"] = [[String: Any]]()
-            // Disabling DNS destroys Mihomo's host mapper. macOS can still hold
-            // its fake IPs, so the next direct-only mode cannot resolve them.
-            // Preserve the mapper while rejecting every upstream DNS dial.
-            let rejectedResolvers = ["223.5.5.5#REJECT"]
-            out["dns"] = ["enable": true, "listen": "127.0.0.1:1053", "ipv6": false,
-                "enhanced-mode": "fake-ip", "fake-ip-range": "198.18.0.1/16",
-                "fake-ip-filter": ["*.lan", "*.local"], "respect-rules": false, "prefer-h3": false,
-                "default-nameserver": rejectedResolvers, "nameserver": rejectedResolvers,
-                "proxy-server-nameserver": rejectedResolvers, "direct-nameserver": rejectedResolvers,
-                "direct-nameserver-follow-policy": false]
-            out["interface-name"] = originalUSB
+            return try emergencyBlock(generated: baseJSON)
         } else {
             let direct = decision.directInterface!
             let upstream = decision.proxyInterface ?? direct
             if decision.mode == .directOnly {
-                nodes = nodes.filter { [campus, dnsNode].contains($0["name"] as? String ?? "") }
+                let outlets = decision.strictProtection ? [campus] : [campus, dnsNode]
+                nodes = nodes.filter { outlets.contains($0["name"] as? String ?? "") }
                 out["proxy-groups"] = [[String: Any]]()
                 out["rules"] = ["MATCH," + campus]
                 out["mode"] = "direct"
             } else { out["mode"] = "rule" }
             for i in nodes.indices {
+                if let name = nodes[i]["name"] as? String, [campus, dnsNode].contains(name) {
+                    nodes[i] = ["name": name, "type": "direct", "udp": true]
+                }
                 nodes[i]["interface-name"] = nodes[i]["name"] as? String == campus ? direct : upstream
                 nodes[i]["ip-version"] = "ipv4"; nodes[i]["mptcp"] = false
             }
@@ -135,7 +149,7 @@ public enum RoutingConfiguration {
             // up. Only a mode that holds a campus outlet may ask it, and the query still
             // leaves through the campus-bound policy, never the phone. Both the apex and
             // its subdomains are listed so matching does not depend on `+.` semantics.
-            // The second DHCP resolver (192.0.2.54) does not answer and is left out.
+            // The second DHCP resolver (10.62.164.14) does not answer and is left out.
             if decision.mode == .split || decision.mode == .directOnly {
                 let campusResolvers = [campusDNS + "#" + campus]
                 dns["nameserver-policy"] = [schoolDomain: campusResolvers,
@@ -158,18 +172,67 @@ public enum RoutingConfiguration {
             out["rules"] = RoutingDirectDomains.prepending(to: current, campus: campus,
                                                            includeApple: !appleViaProxy)
         }
-        // Explicit local exception: never send this lab address to an airport node.
+        // Explicit local exception: never send campus-only addresses to an airport node.
         // Split mode has a Wi-Fi outlet; phone-only modes must reject it.
         if decision.mode == .split || decision.mode == .usbHotspot || decision.mode == .wifiHotspot {
             let target = decision.mode == .split ? campus : "REJECT"
-            let labRule = "IP-CIDR,192.0.2.10/32," + target + ",no-resolve"
+            let pinned = RoutingLocalExceptions.rules(target: target)
             let current = out["rules"] as? [String] ?? []
-            out["rules"] = [labRule] + current.filter { !$0.hasPrefix("IP-CIDR,192.0.2.10/32,") }
+            out["rules"] = pinned + current.filter { !RoutingLocalExceptions.contains($0) }
         }
         if decision.strictProtection {
             out = try RoutingStrictConfiguration.make(out, originalRules: rules, decision: decision, appleViaProxy: appleViaProxy)
         }
+        if decision.strictProtection || decision.proxyInterface != nil {
+            captureRoutes(&out)
+        }
         return try JSONSerialization.data(withJSONObject: out, options: [.sortedKeys, .withoutEscapingSlashes])
+    }
+
+    // This path must work even when subscription validation or normalization failed.
+    // Start from an allowlist so providers, health checks and arbitrary listeners cannot survive.
+    public static func emergencyBlock(generated: Data) throws -> Data {
+        guard let input = try JSONSerialization.jsonObject(with: generated) as? [String: Any],
+              let tun = input["tun"] as? [String: Any],
+              let enabled = tun["enable"] as? NSNumber,
+              CFGetTypeID(enabled) == CFBooleanGetTypeID(), enabled.boolValue else {
+            throw RoutingConfigurationError.unsupported
+        }
+        let retained: Set<String> = ["tun", "mixed-port", "port", "socks-port", "redir-port", "tproxy-port",
+            "external-controller", "external-controller-unix", "secret", "authentication", "bind-address",
+            "allow-lan", "lan-allowed-ips", "lan-disallowed-ips", "skip-auth-prefixes"]
+        var out = input.filter { retained.contains($0.key) }
+        out["mode"] = "rule"
+        out["rules"] = ["MATCH,REJECT"]
+        out["proxies"] = [[String: Any]]()
+        out["proxy-groups"] = [[String: Any]]()
+        out["sniffer"] = ["enable": false]
+        // Preserve the fake-IP mapper across reloads while denying all upstream lookups.
+        let denied = ["223.5.5.5#REJECT"]
+        out["dns"] = ["enable": true, "listen": "127.0.0.1:1053", "ipv6": false,
+            "enhanced-mode": "fake-ip", "fake-ip-range": "198.18.0.1/16",
+            "fake-ip-filter": ["*.lan", "*.local"], "respect-rules": false, "prefer-h3": false,
+            "use-hosts": false, "use-system-hosts": false,
+            "default-nameserver": denied, "nameserver": denied,
+            "proxy-server-nameserver": denied, "direct-nameserver": denied,
+            "direct-nameserver-follow-policy": false] as [String: Any]
+        captureRoutes(&out)
+        return try JSONSerialization.data(withJSONObject: out, options: [.sortedKeys, .withoutEscapingSlashes])
+    }
+
+    private static func captureRoutes(_ out: inout [String: Any]) {
+        // The marker belongs to the expected configuration only. The core need not echo it.
+        out["ez-switch-verify-tun"] = true
+        out["ipv6"] = true
+        out.removeValue(forKey: "hosts")
+        out["geo-auto-update"] = false
+        var tun = out["tun"] as? [String: Any] ?? [:]
+        tun = tun.filter { ["enable", "device", "stack", "mtu", "inet4-address"].contains($0.key) }
+        tun["auto-route"] = true
+        tun["auto-detect-interface"] = false
+        tun["strict-route"] = true
+        tun["dns-hijack"] = ["any:53", "tcp://any:53"]
+        out["tun"] = tun
     }
 
     private static func validate(_ decision: RoutingDecision) throws {

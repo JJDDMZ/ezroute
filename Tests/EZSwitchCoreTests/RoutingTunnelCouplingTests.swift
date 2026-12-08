@@ -14,6 +14,15 @@ final class RoutingTunnelCouplingTests: XCTestCase {
         XCTAssertTrue(suspended.suspended)
     }
 
+    func testSecondQuickTunnelCycleDoesNotNeedAnExtraOffPoll() {
+        var coupling = RoutingTunnelCoupling()
+        for _ in 0..<2 {
+            coupling.tunnelWentOff(wasEnabled: true)
+            XCTAssertTrue(coupling.observeTunnel(enabled: true))
+            coupling.restoreSucceeded()
+        }
+    }
+
     func testManualOffIsNotUndoneWhenTheTunnelComesBack() {
         var coupling = RoutingTunnelCoupling()
         coupling.userSetEnabled()

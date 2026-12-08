@@ -67,6 +67,12 @@ public enum RoutingPolicy {
     public static func validInterface(_ name: String) -> Bool {
         name.range(of: "^en[0-9]+$", options: .regularExpression) != nil
     }
+    /// 已登记严格保护、连着 Wi-Fi，却读不到无线名称：`decide` 会退回 USB 单出口，
+    /// 名单直连不再生效。界面需要说明这个降级，而不是只显示“自动路由运行中”。
+    public static func strictInactiveBecauseIdentityUnreadable(_ network: RoutingNetwork) -> Bool {
+        !network.strictRegistrations.isEmpty && network.wifiInterface != nil &&
+            !network.strictDataUnreadable && !validSSID(network.ssid)
+    }
     public static func decide(_ network: RoutingNetwork) -> RoutingDecision {
         let blocked = RoutingDecision(mode: .blocked, proxyInterface: nil, directInterface: nil)
         guard network.stateReadable,

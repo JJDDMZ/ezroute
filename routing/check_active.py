@@ -8,11 +8,7 @@ import socket
 import subprocess
 import sys
 
-# The lab host is the one deliberate IP exception. RoutingConfiguration.make
-# injects it ahead of the subscription rules so phone-only modes can REJECT it.
-# Every other IP, process, port or network rule that authorizes the campus
-# outlet is still a problem.
-LAB_EXCEPTION = ('IPCIDR', '192.0.2.10/32')
+CAMPUS_HOSTS = {('IPCIDR', '10.61.190.8/32'), ('IPCIDR', '10.69.255.190/32'), ('IPCIDR', '10.65.158.22/32')}
 
 def audit(generated, runtime, proxies, rules):
     problems = []
@@ -47,7 +43,7 @@ def audit(generated, runtime, proxies, rules):
         problems.append('unsafe-rule-target')
     if any(r.get('proxy') == 'EZ-Campus' and r.get('type') not in
            {'Domain', 'DomainSuffix', 'DomainKeyword', 'GeoSite'}
-           and (r.get('type'), r.get('payload')) != LAB_EXCEPTION for r in rules):
+           and (r.get('type'), r.get('payload')) not in CAMPUS_HOSTS for r in rules):
         problems.append('unsafe-campus-rule')
     sniffer = generated.get('sniffer', {})
     if runtime.get('tun', {}).get('enable') and (

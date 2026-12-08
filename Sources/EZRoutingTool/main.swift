@@ -31,7 +31,7 @@ import EZSwitchCore
 /// One end-to-end request through the current Clash entry. This is the only check
 /// that can show whether a mode actually resolves and reaches a given address:
 /// the controller API exposes no runtime DNS configuration at all.
-@MainActor func probeSite(_ raw: String) async throws -> Int32 {
+@MainActor func probeSite(_ raw: String, endpointConfig: Data? = nil) async throws -> Int32 {
     let target = try RoutingWebsiteTester.target(raw)
     let client = MihomoClient()
     let decision = try await currentDecision()
@@ -44,7 +44,7 @@ import EZSwitchCore
     }
     let result: RoutingWebsiteResult
     do {
-        result = try await RoutingWebsiteTester.run(target: target, decision: decision, client: client)
+        result = try await RoutingWebsiteTester.run(target: target, decision: decision, client: client, configuration: endpointConfig)
     } catch {
         row["status"] = "REQUEST_FAILED"
         row["reason"] = (error as? LocalizedError)?.errorDescription ?? "request-or-controller-unavailable"
@@ -53,6 +53,10 @@ import EZSwitchCore
     }
     let expected = result.evidence.map { $0.isDirect ? decision.directInterface : decision.proxyInterface }
     let matches = result.evidence != nil && expected != nil && result.evidence?.interface == expected
+    // Only the private pipe used by the physical test receives the destination.
+    if endpointConfig != nil, let endpoint = result.endpoint {
+        row["endpoint"] = ["address": endpoint.address, "port": endpoint.port]
+    }
     row["http_status"] = result.probe.status
     row["milliseconds"] = result.probe.milliseconds
     row["content_response_success"] = result.probe.isSuccessfulResponse
@@ -117,6 +121,14 @@ import EZSwitchCore
     let data = try JSONSerialization.data(withJSONObject: output, options: [.sortedKeys])
     print(String(decoding: data, as: UTF8.self))
     return confirmed
+}
+
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--capture-probe" {
+    guard isatty(STDOUT_FILENO) == 0 else { exit(2) }
+    do {
+        let config = FileHandle.standardInput.readDataToEndOfFile()
+        exit(try await probeSite(CommandLine.arguments[2], endpointConfig: config))
+    } catch { exit(2) }
 }
 
 if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--site-probe" {

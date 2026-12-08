@@ -89,14 +89,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let model else { return .terminateNow }
         let routing = RoutingModel.shared
-        guard routing.enabled || routing.routingState != .idle || routing.hasPendingDNSRecovery else { return .terminateNow }
+        guard !model.quitting else { return .terminateCancel }
+        if routing.cleanQuitRequested {
+            model.quitting = true
+            Task {
+                let wipe = routing.resetLocalDataRequested
+                guard await routing.prepareCleanQuit(wipeData: wipe) else {
+                    routing.cancelCleanQuit()
+                    let alert = NSAlert()
+                    alert.messageText = "纯净退出未完成"
+                    alert.informativeText = routing.clashStatus.isEmpty
+                        ? "恢复 Clash 或 DNS 失败，应用将继续运行。" : routing.clashStatus
+                    alert.addButton(withTitle: "继续运行")
+                    if routing.recoveryPending {
+                        alert.informativeText += "\n可以保留进度并退出。系统 DNS 会恢复，Clash 可能仍使用旧规则。下次打开后可继续。"
+                        alert.addButton(withTitle: "保留进度并退出")
+                    }
+                    if alert.runModal() == .alertSecondButtonReturn {
+                        if await routing.prepareQuit() {
+                            sender.reply(toApplicationShouldTerminate: true)
+                            return
+                        }
+                        let failure = NSAlert()
+                        failure.messageText = "暂时无法退出"
+                        failure.informativeText = routing.clashStatus
+                        failure.runModal()
+                    }
+                    model.quitting = false
+                    sender.reply(toApplicationShouldTerminate: false)
+                    return
+                }
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+            return .terminateLater
+        }
+        if routing.recoveryPending && routing.controllerOwned {
+            let alert = NSAlert()
+            alert.messageText = "保留恢复进度并退出？"
+            alert.informativeText = "Clash 可能仍在使用上次的规则。退出前会恢复系统 DNS。下次打开后，请继续纯净退出或恢复管理。"
+            alert.addButton(withTitle: "保留进度并退出")
+            alert.addButton(withTitle: "取消")
+            guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+        }
+        guard routing.recoveryPending || routing.enabled || routing.routingState != .idle || routing.hasPendingDNSRecovery else { return .terminateNow }
         model.quitting = true
         Task {
             guard await routing.prepareQuit() else {
                 model.quitting = false
                 let alert = NSAlert()
                 alert.messageText = "退出前的路由调整未完成"
-                alert.informativeText = "应用将继续运行。请在设置中点击“检查路由”，允许 USB DNS 恢复授权并确认 Clash 可用后重试退出。必要时先断开校园 Wi-Fi。"
+                alert.informativeText = routing.clashStatus
                 alert.runModal()
                 sender.reply(toApplicationShouldTerminate: false); return
             }

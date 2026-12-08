@@ -31,6 +31,25 @@ final class RoutingStrictTests: XCTestCase {
         XCTAssertEqual(decision.proxyInterface, "en5")
     }
 
+    func testStrictFallbackIsReportedOnlyWhenRegisteredWiFiIdentityIsUnreadable() {
+        var network = RoutingNetwork(usbInterface: "en5", wifiInterface: "en0")
+        network.strictRegistrations = [campus]
+        // 有登记、连着 Wi-Fi、但读不到名称：这是需要提示用户的降级态。
+        XCTAssertTrue(RoutingPolicy.strictInactiveBecauseIdentityUnreadable(network))
+        // 没连 Wi-Fi：严格保护本来就不适用，不提示。
+        network.wifiInterface = nil
+        XCTAssertFalse(RoutingPolicy.strictInactiveBecauseIdentityUnreadable(network))
+        // 名称可读但没登记：普通分流，不是降级。
+        network.wifiInterface = "en0"; network.ssid = Data("Other".utf8); network.security = 7
+        XCTAssertFalse(RoutingPolicy.strictInactiveBecauseIdentityUnreadable(network))
+        // 命中登记网络：严格保护生效。
+        network.ssid = campus.ssid
+        XCTAssertFalse(RoutingPolicy.strictInactiveBecauseIdentityUnreadable(network))
+        // 没有严格登记：与本判定无关。
+        network.strictRegistrations = []; network.ssid = nil
+        XCTAssertFalse(RoutingPolicy.strictInactiveBecauseIdentityUnreadable(network))
+    }
+
     func testStrictOfflineWhitelistAndDnsCannotFallBackForUnknownDomains() throws {
         let config = try output(usb: nil)
         XCTAssertEqual(config["mode"] as? String, "rule")
@@ -45,10 +64,10 @@ final class RoutingStrictTests: XCTestCase {
         let dns = try XCTUnwrap(config["dns"] as? [String: Any])
         XCTAssertEqual(dns["nameserver"] as? [String], ["223.5.5.5#REJECT"])
         let policy = try XCTUnwrap(dns["nameserver-policy"] as? [String: [String]])
-        XCTAssertEqual(policy["campus.example"], ["192.0.2.53#EZ-Campus"])
-        XCTAssertEqual(policy["+.campus.example"], ["192.0.2.53#EZ-Campus"])
-        XCTAssertEqual(target("jw.campus.example", rules), "EZ-Campus")
-        XCTAssertTrue(rules.contains("DOMAIN-SUFFIX,campus.example,EZ-Campus"))
+        XCTAssertEqual(policy["hzcu.edu.cn"], ["10.61.10.10#EZ-Campus"])
+        XCTAssertEqual(policy["+.hzcu.edu.cn"], ["10.61.10.10#EZ-Campus"])
+        XCTAssertEqual(target("jw.hzcu.edu.cn", rules), "EZ-Campus")
+        XCTAssertTrue(rules.contains("DOMAIN-SUFFIX,hzcu.edu.cn,EZ-Campus"))
         XCTAssertNil(policy["+.cn"])
         XCTAssertNil(policy["chatgpt.com"])
         XCTAssertEqual((config["proxy-groups"] as? [[String: Any]])?.count, 0)
@@ -105,7 +124,7 @@ final class RoutingStrictTests: XCTestCase {
         XCTAssertEqual(offlinePolicy["www.bilibili.com"], ["223.5.5.5#EZ-Campus", "119.29.29.29#EZ-Campus"])
         // Only the school zone may use a wildcard resolver; every other name stays finite.
         XCTAssertTrue(offlinePolicy.keys.allSatisfy {
-            $0 == "+.campus.example" || (!$0.contains("*") && !$0.hasPrefix("+."))
+            $0 == "+.hzcu.edu.cn" || (!$0.contains("*") && !$0.hasPrefix("+."))
         })
         XCTAssertNil(offlinePolicy["mask.icloud.com"])
         if let directory = ProcessInfo.processInfo.environment["EZROUTE_STRICT_FIXTURES_DIR"] {
@@ -118,6 +137,104 @@ final class RoutingStrictTests: XCTestCase {
         }
     }
 
+
+    func testStrictCapturesBothAddressFamiliesAndRejectsLiteralIPv6() throws {
+        for usb in ["en5", nil] as [String?] {
+            let config = try output(usb: usb, tunExtras: [
+                "route-address": ["10.0.0.0/8"], "inet6-route-exclude-address": ["::/0"],
+                "exclude-interface": ["en0"], "auto-route": false])
+            let tun = try XCTUnwrap(config["tun"] as? [String: Any])
+            XCTAssertEqual(tun["auto-route"] as? Bool, true)
+            XCTAssertEqual(tun["strict-route"] as? Bool, true)
+            XCTAssertNil(tun["route-address"])
+            XCTAssertNil(tun["inet6-route-exclude-address"])
+            XCTAssertNil(tun["exclude-interface"])
+            XCTAssertEqual(config["ipv6"] as? Bool, true)
+            XCTAssertEqual((config["sniffer"] as? [String: Any])?["enable"] as? Bool, false)
+            XCTAssertEqual((config["rules"] as? [String])?.dropFirst(3).first, "IP-CIDR6,::/0,REJECT,no-resolve")
+        }
+    }
+
+    func testBingRequiresMobileProxy() throws {
+        let offlineRules = try XCTUnwrap(output(usb: nil)["rules"] as? [String])
+        for host in ["bing.com", "www.bing.com", "cn.bing.com", "copilot.microsoft.com"] {
+            XCTAssertEqual(target(host, offlineRules), "REJECT")
+        }
+        let onlineRules = try XCTUnwrap((try output(usb: "en5"))["rules"] as? [String])
+        // 在线时保持订阅走向：直连会按大陆 IP 把结果降级成国内版。
+        XCTAssertEqual(target("www.bing.com", onlineRules), "Proxy")
+        XCTAssertEqual(target("cn.bing.com", onlineRules), "Proxy")
+        XCTAssertFalse(onlineRules.contains("DOMAIN-SUFFIX,bing.com,EZ-Campus"))
+    }
+
+    func testBingNeverGetsCampusDNS() throws {
+        let offlinePolicy = try XCTUnwrap(((try output(usb: nil))["dns"] as? [String: Any])?["nameserver-policy"] as? [String: [String]])
+        for host in ["bing.com", "www.bing.com", "cn.bing.com", "th.bing.com", "edgeservices.bing.com"] {
+            XCTAssertNil(offlinePolicy[host], host)
+        }
+        // 离线不得因此获得宽泛后缀解析。
+        XCTAssertNil(offlinePolicy["+.bing.com"])
+        XCTAssertTrue(offlinePolicy.keys.allSatisfy {
+            $0 == "+.hzcu.edu.cn" || (!$0.contains("*") && !$0.hasPrefix("+."))
+        })
+        let onlinePolicy = try XCTUnwrap(((try output(usb: "en5"))["dns"] as? [String: Any])?["nameserver-policy"] as? [String: [String]])
+        XCTAssertNil(onlinePolicy["bing.com"])
+        XCTAssertNil(onlinePolicy["www.bing.com"])
+    }
+
+    func testStrictKeepsLabAddressOnCampusWithAndWithoutUsb() throws {
+        for usb in ["en5", nil] as [String?] {
+            let rules = try XCTUnwrap((try output(usb: usb))["rules"] as? [String])
+            XCTAssertEqual(rules.first, "IP-CIDR,10.61.190.8/32,EZ-Campus,no-resolve", usb ?? "offline")
+            XCTAssertEqual(rules[2], "IP-CIDR,10.65.158.22/32,EZ-Campus,no-resolve")
+            XCTAssertEqual(target("10.65.158.23", rules), usb == nil ? "REJECT" : "Proxy")
+            XCTAssertEqual(rules[1], "IP-CIDR,10.69.255.190/32,EZ-Campus,no-resolve")
+            XCTAssertEqual(target("10.69.255.191", rules), usb == nil ? "REJECT" : "Proxy")
+            XCTAssertFalse(rules.contains { $0.contains("10.0.0.0/8") }, usb ?? "offline")
+            XCTAssertFalse(rules.contains { $0.contains("10.61.0.0/16") }, usb ?? "offline")
+            XCTAssertEqual(target("10.61.190.9", rules), usb == nil ? "REJECT" : "Proxy", usb ?? "offline")
+        }
+    }
+
+    func testPortalOverridesBootstrapAndSubscriptionWithOrWithoutUSB() throws {
+        for usb in ["en5", nil] as [String?] {
+            let config = try output(usb: usb, extraRules: [
+                "IP-CIDR,10.65.158.22/32,REJECT,no-resolve",
+                "IP-CIDR,10.69.255.190/32,REJECT,no-resolve",
+                "IP-CIDR,10.69.255.190/32,Proxy,no-resolve"
+            ])
+            let rules = try XCTUnwrap(config["rules"] as? [String])
+            XCTAssertEqual(rules.filter { $0.contains("10.65.158.") }, ["IP-CIDR,10.65.158.22/32,EZ-Campus,no-resolve"])
+            XCTAssertEqual(rules.filter { $0.contains("10.69.255.") },
+                           ["IP-CIDR,10.69.255.190/32,EZ-Campus,no-resolve"])
+        }
+    }
+
+    func testStrictLabAddressOutranksSubscriptionIpRules() throws {
+        // 订阅里的同址规则被严格配置替换为唯一一条校园规则：既不重复，也不会被它抢先拒绝。
+        for subscriptionTarget in ["REJECT", "Proxy"] {
+            let rules = try XCTUnwrap((try output(
+                usb: "en5",
+                extraRules: ["IP-CIDR,10.61.190.8/32,\(subscriptionTarget),no-resolve"]))["rules"] as? [String])
+            XCTAssertEqual(rules.filter { $0.hasPrefix("IP-CIDR,10.61.190.8/32,") },
+                           ["IP-CIDR,10.61.190.8/32,EZ-Campus,no-resolve"], subscriptionTarget)
+            XCTAssertEqual(rules.first, "IP-CIDR,10.61.190.8/32,EZ-Campus,no-resolve", subscriptionTarget)
+            XCTAssertFalse(rules.contains { $0.hasPrefix("IP-CIDR,10.61.190.8/32,\(subscriptionTarget)")
+                && !$0.contains("EZ-Campus") }, subscriptionTarget)
+        }
+    }
+
+    /// 启动脚本会在订阅配置里预置一条同址 REJECT。严格配置不得留下重复规则：
+    /// 规则集里该地址只能出现一次，且必须指向校园出口。
+    func testStrictLabAddressAppearsExactlyOnceEvenWhenBootstrapPinnedIt() throws {
+        for usb in ["en5", nil] as [String?] {
+            let rules = try XCTUnwrap((try output(
+                usb: usb,
+                extraRules: ["IP-CIDR,10.61.190.8/32,REJECT,no-resolve"]))["rules"] as? [String])
+            let matches = rules.filter { $0.hasPrefix("IP-CIDR,10.61.190.8/32,") }
+            XCTAssertEqual(matches, ["IP-CIDR,10.61.190.8/32,EZ-Campus,no-resolve"], usb ?? "offline")
+        }
+    }
 
     func testStrictWhitelistInvariants() {
         let suffixes = RoutingStrictDomains.suffixes
@@ -133,7 +250,7 @@ final class RoutingStrictTests: XCTestCase {
             !suffixes.contains { host == $0 || host.hasSuffix("." + $0) }
         }, "精确主机已被后缀覆盖")
         XCTAssertTrue(Set(exact).isDisjoint(with: Set(apple)), "Apple 与非 Apple 重叠")
-        XCTAssertTrue(suffixes.contains("campus.example"), "校内域名必须整域放行")
+        XCTAssertTrue(suffixes.contains("hzcu.edu.cn"), "校内域名必须整域放行")
         XCTAssertFalse(suffixes.contains(where: { $0.split(separator: ".").count < 2 }), "裸顶级域不得放行")
 
         let dns = RoutingStrictDomains.knownDNSHosts
@@ -201,19 +318,21 @@ final class RoutingStrictTests: XCTestCase {
     }
 
     private func output(usb: String?, appleViaProxy: Bool = false,
-                        tunExtras: [String: Any] = [:]) throws -> [String: Any] {
+                        tunExtras: [String: Any] = [:], extraRules: [String] = []) throws -> [String: Any] {
         let tun = ["enable": true].merging(tunExtras) { _, new in new }
+        let subscription = ["DOMAIN,denied.bilibili.com,REJECT", "DOMAIN,special.bilibili.com,Proxy",
+                            "DOMAIN-SUFFIX,bing.com,Proxy",
+                            "DOMAIN-SUFFIX,apple.com,Proxy",
+                            "DOMAIN-SUFFIX,cn,EZ-Campus", "DOMAIN-SUFFIX,icloud.com.cn,EZ-Campus",
+                            "DOMAIN-SUFFIX,bilibili.com,EZ-Campus", "DOMAIN-KEYWORD,officecdn,EZ-Campus",
+                            "DOMAIN,new-subscription.example,EZ-Campus"] + extraRules + ["MATCH,Proxy"]
         let base: [String: Any] = ["mode": "rule", "interface-name": "en5", "tun": tun,
             "proxies": [["name": "Node", "type": "trojan", "server": "example.invalid", "port": 443,
                          "password": "fixture", "interface-name": "en5"],
                         ["name": "EZ-Campus", "type": "direct", "interface-name": "en0"],
                         ["name": "EZ-USB-DNS", "type": "direct", "interface-name": "en5"]],
             "proxy-groups": [["name": "Proxy", "type": "select", "proxies": ["Node"]]],
-            "rules": ["DOMAIN,denied.bilibili.com,REJECT", "DOMAIN,special.bilibili.com,Proxy",
-                      "DOMAIN-SUFFIX,apple.com,Proxy",
-                      "DOMAIN-SUFFIX,cn,EZ-Campus", "DOMAIN-SUFFIX,icloud.com.cn,EZ-Campus",
-                      "DOMAIN-SUFFIX,bilibili.com,EZ-Campus", "DOMAIN-KEYWORD,officecdn,EZ-Campus",
-                      "DOMAIN,new-subscription.example,EZ-Campus", "MATCH,Proxy"]]
+            "rules": subscription]
         let decision = RoutingDecision(mode: usb == nil ? .directOnly : .split,
             proxyInterface: usb, directInterface: "en0", strictProtection: true)
         return try JSONSerialization.jsonObject(with: RoutingConfiguration.make(

@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 import Security
 import SystemConfiguration
 import EZSwitchCore
@@ -6,6 +7,8 @@ import EZSwitchCore
 /// Uses network-service UUIDs, never localized service names or shell commands.
 @MainActor final class SystemDNSBackend: ManagedDNSBackend {
     private let authorization = NetworkDNSAuthorization()
+    private let log = Logger(subsystem: "dev.ezswitch.app", category: "system-dns")
+    private var writes = 0
     func allowAuthorizationRetry() { authorization.denied = false }
     func service(for interface: String) throws -> DNSService {
         let preferences = try preferences()
@@ -20,8 +23,13 @@ import EZSwitchCore
         guard let service = SCNetworkServiceCopy(preferences, id as CFString) else { return nil }
         return try read(service, in: preferences)
     }
-    func replace(_ service: DNSService, with configuration: Data?) throws {
-        try authorization.acquire()
+    func replace(_ service: DNSService, with configuration: Data?, reason: DNSChangeReason) throws {
+        log.notice("DNS request interface=\(service.interface, privacy: .public) service=\(service.id, privacy: .private(mask: .hash)) reason=\(reason.rawValue, privacy: .public)")
+        do { try authorization.acquire() }
+        catch {
+            log.notice("DNS authorization failed interface=\(service.interface, privacy: .public) reason=\(reason.rawValue, privacy: .public)")
+            throw error
+        }
         let preferences = try preferences(authorized: true)
         guard SCPreferencesLock(preferences, false) else { throw ManagedDNSError.writeFailed }
         defer { SCPreferencesUnlock(preferences) }
@@ -32,19 +40,24 @@ import EZSwitchCore
         }
         let current = try read(live, in: preferences)
         guard ManagedDNS.equivalent(current.configuration, service.configuration) else { throw ManagedDNSError.changedExternally }
-        let path = "/NetworkServices/\(service.id)/DNS" as CFString
-        if let configuration {
-            guard let value = try PropertyListSerialization.propertyList(from: configuration, format: nil) as? [String: Any],
-                  SCPreferencesPathSetValue(preferences, path, value as CFDictionary) else { throw ManagedDNSError.writeFailed }
-        } else if SCPreferencesPathGetValue(preferences, path) != nil {
-            guard SCPreferencesPathRemoveValue(preferences, path) else { throw ManagedDNSError.writeFailed }
+        if !ManagedDNS.equivalent(current.configuration, configuration) {
+            let path = "/NetworkServices/\(service.id)/DNS" as CFString
+            if let configuration {
+                guard let value = try PropertyListSerialization.propertyList(from: configuration, format: nil) as? [String: Any],
+                      SCPreferencesPathSetValue(preferences, path, value as CFDictionary) else { throw ManagedDNSError.writeFailed }
+            } else {
+                guard SCPreferencesPathRemoveValue(preferences, path) else { throw ManagedDNSError.writeFailed }
+            }
+            guard SCPreferencesCommitChanges(preferences) else { throw ManagedDNSError.writeFailed }
+            writes += 1
+            log.notice("DNS committed interface=\(service.interface, privacy: .public) reason=\(reason.rawValue, privacy: .public) writes=\(self.writes, privacy: .public)")
         }
-        guard SCPreferencesCommitChanges(preferences) else { throw ManagedDNSError.writeFailed }
         guard SCPreferencesApplyChanges(preferences) else {
             // A commit can succeed while notification fails. Keep the caller's
             // recovery journal; the next restore re-applies the original settings.
             throw ManagedDNSError.writeFailed
         }
+        log.notice("DNS applied interface=\(service.interface, privacy: .public) reason=\(reason.rawValue, privacy: .public)")
     }
     private func preferences(authorized: Bool = false) throws -> SCPreferences {
         let value = authorized

@@ -21,7 +21,7 @@ import AppKit
             Task { @MainActor in object.changed?() }
         }, &context)
         if let store {
-            SCDynamicStoreSetNotificationKeys(store, nil, ["State:/Network/Interface/en[0-9]+/Link", "State:/Network/Interface/en[0-9]+/IPv4"] as CFArray)
+            SCDynamicStoreSetNotificationKeys(store, nil, ["State:/Network/Interface/en[0-9]+/Link", "State:/Network/Interface/en[0-9]+/IPv4", "State:/Network/Interface/en[0-9]+/IPv6"] as CFArray)
             source = SCDynamicStoreCreateRunLoopSource(nil, store, 0)
             if let source { CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes) }
         }

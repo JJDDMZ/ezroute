@@ -31,6 +31,27 @@ import XCTest
         try manager.restore()
         XCTAssertTrue(ManagedDNS.equivalent(backend.settings, original))
     }
+    func testOnlyExactBaselineCanBeReclaimedOnceAcrossRestart() throws {
+        let backend = DNSBackendFixture()
+        let journal = temporaryJournal(); defer { try? FileManager.default.removeItem(at: journal.deletingLastPathComponent()) }
+        let original = try plist(["ServerAddresses": ["1.1.1.1"], "SearchDomains": ["example.test"]])
+        backend.settings = original
+        let manager = ManagedDNS(backend: backend, journalURL: journal)
+        try manager.synchronize(interface: "en6", address: "198.18.0.2")
+        backend.settings = try plist(["ServerAddresses": ["1.1.1.1"]])
+        XCTAssertThrowsError(try manager.synchronize(interface: "en6", address: "198.18.0.2", afterVerifiedTransition: true))
+        backend.settings = original
+        XCTAssertThrowsError(try manager.synchronize(interface: "en6", address: "198.18.0.2"))
+        try manager.synchronize(interface: "en6", address: "198.18.0.2", afterVerifiedTransition: true)
+        XCTAssertEqual(try addresses(backend.settings), ["198.18.0.2"])
+        backend.settings = original
+        let restarted = ManagedDNS(backend: backend, journalURL: journal)
+        XCTAssertThrowsError(try restarted.synchronize(interface: "en6", address: "198.18.0.2", afterVerifiedTransition: true))
+        XCTAssertEqual(backend.writes, 2)
+        try restarted.restore()
+        XCTAssertTrue(ManagedDNS.equivalent(backend.settings, original))
+    }
+
     func testExternalEditIsNotOverwrittenOnRestore() throws {
         let backend = DNSBackendFixture()
         let journal = temporaryJournal(); defer { try? FileManager.default.removeItem(at: journal.deletingLastPathComponent()) }
@@ -41,6 +62,53 @@ import XCTest
         try manager.restore()
         XCTAssertEqual(try addresses(backend.settings), ["8.8.8.8"])
         XCTAssertEqual(backend.writes, 1)
+    }
+
+    func testExistingTunnelAddressDoesNotRequireSystemWrite() throws {
+        let backend = DNSBackendFixture()
+        backend.settings = try plist(["ServerAddresses": ["198.18.0.2"]])
+        let journal = temporaryJournal(); defer { try? FileManager.default.removeItem(at: journal.deletingLastPathComponent()) }
+        let manager = ManagedDNS(backend: backend, journalURL: journal)
+        try manager.synchronize(interface: "en6", address: "198.18.0.2")
+        try manager.restore()
+        XCTAssertEqual(backend.writes, 0)
+        XCTAssertFalse(manager.hasPendingChanges)
+    }
+
+    func testRetargetsTunnelAddressWithOneWriteAndRestoresFirstOriginal() throws {
+        let backend = DNSBackendFixture()
+        let journal = temporaryJournal(); defer { try? FileManager.default.removeItem(at: journal.deletingLastPathComponent()) }
+        let manager = ManagedDNS(backend: backend, journalURL: journal)
+        try manager.synchronize(interface: "en6", address: "198.18.0.2")
+        try manager.synchronize(interface: "en6", address: "198.19.0.2")
+        XCTAssertEqual(backend.writes, 2)
+        XCTAssertEqual(try addresses(backend.settings), ["198.19.0.2"])
+        try ManagedDNS(backend: backend, journalURL: journal).restore()
+        XCTAssertNil(backend.settings)
+        XCTAssertEqual(backend.writes, 3)
+    }
+
+    func testFailedRetargetBeforeWriteStillRecoversFirstOriginal() throws {
+        let backend = DNSBackendFixture()
+        let journal = temporaryJournal(); defer { try? FileManager.default.removeItem(at: journal.deletingLastPathComponent()) }
+        let manager = ManagedDNS(backend: backend, journalURL: journal)
+        try manager.synchronize(interface: "en6", address: "198.18.0.2")
+        backend.failBeforeWrite = true
+        XCTAssertThrowsError(try manager.synchronize(interface: "en6", address: "198.19.0.2"))
+        XCTAssertEqual(try addresses(backend.settings), ["198.18.0.2"])
+        backend.failBeforeWrite = false
+        try ManagedDNS(backend: backend, journalURL: journal).restore()
+        XCTAssertNil(backend.settings)
+    }
+
+    func testRestartRetriesUnconfirmedApplyForSameAddress() throws {
+        let backend = DNSBackendFixture(); backend.failAfterWrite = true
+        let journal = temporaryJournal(); defer { try? FileManager.default.removeItem(at: journal.deletingLastPathComponent()) }
+        let manager = ManagedDNS(backend: backend, journalURL: journal)
+        XCTAssertThrowsError(try manager.synchronize(interface: "en6", address: "198.18.0.2"))
+        backend.failAfterWrite = false
+        try ManagedDNS(backend: backend, journalURL: journal).synchronize(interface: "en6", address: "198.18.0.2")
+        XCTAssertEqual(backend.writes, 2)
     }
     func testFailedApplyKeepsOriginalForRecovery() throws {
         let backend = DNSBackendFixture(); backend.failAfterWrite = true
@@ -135,6 +203,7 @@ import XCTest
     var interface = "en6"
     var writes = 0
     var touchedServices: [String] = []
+    var failBeforeWrite = false
     var failAfterWrite = false
     var denyBeforeWrite = false
     func service(for interface: String) throws -> DNSService {
@@ -144,8 +213,9 @@ import XCTest
     func service(id: String) throws -> DNSService? {
         DNSService(id: id, interface: interface, configuration: settings)
     }
-    func replace(_ service: DNSService, with configuration: Data?) throws {
+    func replace(_ service: DNSService, with configuration: Data?, reason: DNSChangeReason) throws {
         if denyBeforeWrite { throw ManagedDNSError.authorizationDenied }
+        if failBeforeWrite { throw ManagedDNSError.writeFailed }
         guard service.id == "usb-service", service.interface == interface,
               ManagedDNS.equivalent(service.configuration, settings) else { throw ManagedDNSError.changedExternally }
         writes += 1; touchedServices.append(service.id); settings = configuration
@@ -254,6 +324,116 @@ import XCTest
         _ = try await wrapped.verify(configuration: blocked, shouldContinue: { true })
         XCTAssertNil(backend.settings)
     }
+    func testVerifiedTransitionCanRecoverUSBBaselineAndRestoreOnExit() async throws {
+        let backend = DNSBackendFixture()
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("ez-dns-controller-\(UUID())/dns.json")
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let dns = ManagedDNS(backend: backend, journalURL: file)
+        let wrapped = DNSRoutingController(controller: DNSControllerFixture(), dns: dns,
+                                           runtime: { try self.runtime() }, selectedUSB: { "en6" })
+        _ = try await wrapped.verify(configuration: configuration(), shouldContinue: { true })
+        backend.settings = nil
+        let block = try JSONSerialization.data(withJSONObject: ["mode": "rule", "rules": ["MATCH,REJECT"]])
+        _ = try await wrapped.verifyTransitionBlock(configuration: block)
+        let target = try configuration()
+        try await wrapped.apply(configuration: target)
+        _ = try await wrapped.verify(configuration: target, shouldContinue: { true })
+        XCTAssertNotNil(backend.settings)
+        XCTAssertEqual(backend.writes, 2)
+        try dns.restore()
+        XCTAssertNil(backend.settings)
+    }
+
+    func testTemporaryBlockKeepsSelectedUSBDNSWithoutWritingAgain() async throws {
+        let backend = DNSBackendFixture(); let controller = DNSControllerFixture()
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("ez-dns-controller-\(UUID())/dns.json")
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let dns = ManagedDNS(backend: backend, journalURL: file)
+        let wrapped = DNSRoutingController(controller: controller, dns: dns, runtime: { try self.runtime() }, selectedUSB: { "en6" })
+        _ = try await wrapped.verify(configuration: configuration(), shouldContinue: { true })
+        let blocked = try JSONSerialization.data(withJSONObject: ["mode": "rule", "interface-name": "en6", "proxies": []])
+        let verified = try await wrapped.verifyTransitionBlock(configuration: blocked)
+        XCTAssertTrue(verified)
+        _ = try await wrapped.verify(configuration: configuration(), shouldContinue: { true })
+        XCTAssertEqual(backend.writes, 1)
+        XCTAssertTrue(dns.hasPendingChanges)
+        _ = try await wrapped.verify(configuration: blocked, shouldContinue: { true })
+        XCTAssertNil(backend.settings)
+        XCTAssertEqual(backend.writes, 2)
+    }
+    func testSuspendedSessionKeepsUSBDNSUntilExplicitTunnelOff() async throws {
+        let backend = DNSBackendFixture(); let controller = DNSControllerFixture()
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("ez-dns-controller-\(UUID())/dns.json")
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let dns = ManagedDNS(backend: backend, journalURL: file)
+        let wrapped = DNSRoutingController(controller: controller, dns: dns, runtime: { try self.runtime() }, selectedUSB: { "en6" },
+            keepUSBWhileSuspended: { true })
+        _ = try await wrapped.verify(configuration: configuration(), shouldContinue: { true })
+        let blocked = try JSONSerialization.data(withJSONObject: ["mode": "rule", "rules": ["MATCH,REJECT"], "proxies": []])
+        _ = try await wrapped.verify(configuration: blocked, shouldContinue: { true })
+        XCTAssertEqual(backend.writes, 1)
+        XCTAssertTrue(dns.hasPendingChanges)
+        controller.tun = false
+        _ = try await wrapped.tunnelEnabled()
+        XCTAssertNil(backend.settings)
+        XCTAssertEqual(backend.writes, 2)
+    }
+    func testDistinctControllerOutageAllowsOneMoreExactBaselineRecovery() async throws {
+        let backend = DNSBackendFixture(), controller = DNSControllerFixture()
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("ez-restart-\(UUID())/dns.json")
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let dns = ManagedDNS(backend: backend, journalURL: file)
+        let wrapped = DNSRoutingController(controller: controller, dns: dns, runtime: { try self.runtime() },
+            selectedUSB: { "en6" }, deferDNSRelease: { true })
+        let target = try configuration()
+        func reload() async throws {
+            try await wrapped.apply(configuration: target)
+            _ = try await wrapped.verify(configuration: target, shouldContinue: { true })
+        }
+        try await reload()
+        backend.settings = nil
+        try await reload()
+        controller.unavailable = true
+        do { _ = try await wrapped.tunnelEnabled(); XCTFail() } catch {}
+        controller.unavailable = false
+        _ = try await wrapped.tunnelEnabled()
+        backend.settings = nil
+        try await reload()
+        XCTAssertEqual(backend.writes, 3)
+        backend.settings = nil
+        do { try await reload(); XCTFail() } catch ManagedDNSError.changedExternally {}
+        XCTAssertEqual(backend.writes, 3)
+    }
+
+    func testShortOutageReusesDNSAndRepeatedOffPollsDoNotExtendDeadline() async throws {
+        let backend = DNSBackendFixture(), controller = DNSControllerFixture()
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("ez-grace-\(UUID())/dns.json")
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let dns = ManagedDNS(backend: backend, journalURL: file)
+        var time: TimeInterval = 0
+        let wrapped = DNSRoutingController(controller: controller, dns: dns, runtime: { try self.runtime() },
+            selectedUSB: { "en6" }, deferDNSRelease: { true }, now: { time })
+        _ = try await wrapped.verify(configuration: configuration(), shouldContinue: { true })
+        controller.unavailable = true
+        do { _ = try await wrapped.tunnelEnabled(); XCTFail() } catch {}
+        XCTAssertEqual(backend.writes, 1)
+        controller.unavailable = false
+        time = 15
+        _ = try await wrapped.tunnelEnabled()
+        _ = try await wrapped.verify(configuration: configuration(), shouldContinue: { true })
+        XCTAssertEqual(backend.writes, 1)
+        controller.tun = false
+        for instant in [20.0, 35, 49] {
+            time = instant
+            _ = try await wrapped.tunnelEnabled()
+            XCTAssertEqual(backend.writes, 1)
+        }
+        time = 50
+        _ = try await wrapped.tunnelEnabled()
+        XCTAssertEqual(backend.writes, 2)
+        XCTAssertFalse(dns.hasPendingChanges)
+    }
+
     func testUnreachableCoreRestoresDNS() async throws {
         let backend = DNSBackendFixture(); let controller = DNSControllerFixture()
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("ez-dns-controller-\(UUID())/dns.json")
